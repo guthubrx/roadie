@@ -176,6 +176,15 @@ public enum RoadieModuleCatalog {
             summaryEN: "Type `timer 15m` or `pomodoro` in the bar (local notifications).",
             offByDefault: false
         ),
+        RoadieModuleDescriptor(
+            settingID: "agent.enabled",
+            symbolName: "eye.trianglebadge.exclamationmark",
+            titleFR: "Vision & lecture pour agents IA (`roadie agent`)",
+            titleEN: "AI agent vision & text reading (`roadie agent`)",
+            summaryFR: "Permet à vos agents de chercher du texte, lire ou rogner une zone d'une fenêtre (même sur stage inactive) sans capture plein écran. Gestionnaires de mots de passe et champs sécurisés toujours bloqués. 0 Mo au repos.",
+            summaryEN: "Lets agents find text, read or crop a window region (even on inactive stages) without full-screen captures. Password managers and secure fields are always blocked. Zero RAM when idle.",
+            offByDefault: false
+        ),
     ]
 }
 

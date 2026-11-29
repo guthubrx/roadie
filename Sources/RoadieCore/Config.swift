@@ -21,6 +21,8 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
     public var clipboard: ClipboardConfig
     /// Snippets locaux et expandeur optionnel (Spec 163).
     public var snippets: SnippetsConfig
+    /// Accès agents IA (vision, recherche, capture rognée et attente réactive, Spec 173).
+    public var agent: AgentConfig
 
     public init(
         interface: InterfaceConfig = InterfaceConfig(),
@@ -38,7 +40,8 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
         switcher: WindowSwitcherConfig = WindowSwitcherConfig(),
         shortcuts: [CommandShortcut] = [],
         clipboard: ClipboardConfig = ClipboardConfig(),
-        snippets: SnippetsConfig = SnippetsConfig()
+        snippets: SnippetsConfig = SnippetsConfig(),
+        agent: AgentConfig = AgentConfig()
     ) {
         self.interface = interface
         self.tiling = tiling
@@ -56,6 +59,7 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
         self.shortcuts = shortcuts
         self.clipboard = clipboard
         self.snippets = snippets
+        self.agent = agent
     }
 
     public init(
@@ -72,7 +76,8 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
         overview: OverviewConfig = OverviewConfig(),
         switcher: WindowSwitcherConfig = WindowSwitcherConfig(),
         clipboard: ClipboardConfig = ClipboardConfig(),
-        snippets: SnippetsConfig = SnippetsConfig()
+        snippets: SnippetsConfig = SnippetsConfig(),
+        agent: AgentConfig = AgentConfig()
     ) {
         self.init(
             interface: interface,
@@ -89,7 +94,8 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
             overview: overview,
             switcher: switcher,
             clipboard: clipboard,
-            snippets: snippets
+            snippets: snippets,
+            agent: agent
         )
     }
 
@@ -110,6 +116,7 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
         case shortcuts
         case clipboard
         case snippets
+        case agent
     }
 
     // Alias public ; le modèle interne et les anciens fichiers restent compatibles.
@@ -133,6 +140,7 @@ public struct RoadieConfig: Equatable, Codable, Sendable {
         self.shortcuts = try c.decodeIfPresent([CommandShortcut].self, forKey: .shortcuts) ?? []
         self.clipboard = try c.decodeIfPresent(ClipboardConfig.self, forKey: .clipboard) ?? ClipboardConfig()
         self.snippets = try c.decodeIfPresent(SnippetsConfig.self, forKey: .snippets) ?? SnippetsConfig()
+        self.agent = try c.decodeIfPresent(AgentConfig.self, forKey: .agent) ?? AgentConfig()
         let launcher = try decoder.container(keyedBy: LauncherKeys.self)
         if launcher.contains(.launcher) {
             self.experimental.targetMode = try TargetModeConfig(

@@ -598,6 +598,93 @@ public struct WindowCommandService {
         return commandResult
     }
 
+    /// Redimensionne exactement une fenêtre à `size` (`W×H`, Spec 173).
+    /// Conserve l'origine courante (fonctionne sur stage active ou inactive sans voler le focus).
+    public func resize(windowID: WindowID? = nil, size: CGSize) -> WindowCommandResult {
+        guard size.width.isFinite, size.height.isFinite, size.width >= 80, size.height >= 60 else {
+            return WindowCommandResult(
+                message: "window resize: invalid size \(Int(size.width))x\(Int(size.height)) (minimum 80x60)",
+                changed: false,
+                outcome: .failed
+            )
+        }
+        let generation = PlacementGeneration.shared.next()
+        let snapshot = service.snapshot(followFocus: windowID == nil)
+        let target: ScopedWindowSnapshot?
+        if let windowID {
+            target = snapshot.windows.first { $0.window.id == windowID }
+        } else if let focusedID = service.focusedWindowID() ?? snapshot.focusedWindowID,
+                  let focused = snapshot.windows.first(where: { $0.window.id == focusedID }) {
+            target = focused
+        } else {
+            target = activeWindow(in: snapshot)
+        }
+        guard let entry = target else {
+            let suffix = windowID.map { " \($0.rawValue): unknown window" } ?? ": no active window"
+            return WindowCommandResult(
+                message: "window resize\(suffix)",
+                changed: false,
+                outcome: windowID == nil ? .noOp : .failed
+            )
+        }
+
+        let currentFrame = entry.window.frame.cgRect
+        let targetRect = Rect(
+            x: Double(currentFrame.origin.x),
+            y: Double(currentFrame.origin.y),
+            width: Double(size.width.rounded()),
+            height: Double(size.height.rounded())
+        )
+        let applyResult = service.apply(
+            ApplyPlan(commands: [ApplyCommand(window: entry.window, frame: targetRect)]),
+            generation: generation
+        )
+        guard applyResult.attempted > 0 && applyResult.failed < applyResult.attempted else {
+            return WindowCommandResult(
+                message: "window resize \(entry.window.id.rawValue): failed (\(applyResult.failed)/\(applyResult.attempted))",
+                changed: false,
+                outcome: .failed
+            )
+        }
+        let actual = applyResult.items.first(where: { $0.windowID == entry.window.id })?.actual ?? targetRect
+        // Si la fenêtre est tuilée dans un arbre actif, réconcilier les frontières pour éviter un snap-back.
+        if let scope = entry.scope,
+           let stage = snapshot.state.stage(scope: scope),
+           stage.mode.usesTreeEngine,
+           snapshot.state.displays[scope.displayID]?.desktops[scope.desktopID]?.activeStageID == scope.stageID,
+           let tree = stageStore.state().bspTree(for: scope),
+           let geometry = service.commandTreeGeometry(for: scope, tree: tree, in: snapshot) {
+            let updatedTree = tree
+                .adjustingFence(of: entry.window.id, edge: .right, to: actual.cgRect, in: geometry.container, innerGap: geometry.innerGap, tabBarHeight: geometry.tabBarHeight, excluding: geometry.absent)
+                .adjustingFence(of: entry.window.id, edge: .down, to: actual.cgRect, in: geometry.container, innerGap: geometry.innerGap, tabBarHeight: geometry.tabBarHeight, excluding: geometry.absent)
+            if updatedTree != tree {
+                _ = try? stageStore.mutateChecked { state in
+                    state.setBSPTree(updatedTree, for: scope)
+                }
+            }
+        }
+        let commandResult = WindowCommandResult(
+            message: "window resize \(entry.window.id.rawValue): \(Int(actual.width.rounded()))x\(Int(actual.height.rounded())) (requested \(Int(targetRect.width))x\(Int(targetRect.height)))",
+            changed: true,
+            outcome: .changed
+        )
+        appendWindowCommandEvent(
+            verb: "window.resize",
+            snapshot: snapshot,
+            active: entry,
+            scope: entry.scope,
+            result: commandResult,
+            applyResult: applyResult,
+            extra: [
+                "requestedWidth": String(Int(targetRect.width)),
+                "requestedHeight": String(Int(targetRect.height)),
+                "actualWidth": String(Int(actual.width.rounded())),
+                "actualHeight": String(Int(actual.height.rounded())),
+            ]
+        )
+        return commandResult
+    }
+
     /// Ferme gracieusement la fenêtre ciblée (ou focalisée) via son bouton AX de fermeture (Spec 160).
     public func close(windowID: WindowID? = nil) -> WindowCommandResult {
         let snapshot = service.snapshot()

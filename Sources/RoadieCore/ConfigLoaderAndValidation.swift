@@ -15,7 +15,8 @@ public enum RoadieConfigLoader {
                                       "file_types", "file_excluded_folders"],
         "switcher": ["excluded_bundles", "zone_click_excluded_bundles", "zone_clicks_per_app", "shortcuts"],
         "clipboard": ["excluded_bundles"],
-        "snippets": ["items"]
+        "snippets": ["items"],
+        "agent": ["blocked_bundles"]
     ]
 
     /// Tables qui sont elles-mêmes des tableaux de tables ou leurs sous-tables.
@@ -215,7 +216,8 @@ private enum ConfigValidationRules {
         "shortcuts",
         "clipboard",
         "snippets",
-        "snippets.items"
+        "snippets.items",
+        "agent"
     ]
 
     private static let knownUnsupportedTables: Set<String> = [
@@ -288,7 +290,8 @@ private enum ConfigValidationRules {
             "rules.action": ["manage", "exclude", "assign_desktop", "assign_display", "assign_stage", "follow", "floating", "layout", "gap_override", "scratchpad", "emit_event", "remember_frame"],
             "clipboard": ["enabled", "max_items", "retention_days", "excluded_bundles"],
             "snippets": ["enabled", "auto_expand", "items"],
-            "snippets.items": ["keyword", "title", "body"]
+            "snippets.items": ["keyword", "title", "body"],
+            "agent": ["enabled", "blocked_bundles"]
         ]
         keys["launcher"] = keys["experimental.target_mode"]
         keys["launcher.web_searches"] = keys["experimental.target_mode.web_searches"]

@@ -44,6 +44,8 @@ extension SettingsCatalog {
         case "clipboard.excluded_bundles":
             return list(.text, ClipboardConfig.defaultExcludedBundles.map(SettingValue.string),
                         suggestions: ClipboardConfig.defaultExcludedBundles, unique: true)
+        case "agent.blocked_bundles":
+            return list(.text, [], suggestions: AgentConfig.builtInBlockedBundles, unique: true)
         case "snippets.items":
             return rows("snippets.items", [
                 field("keyword", tr("Mot-clé", "Keyword"), required: true,

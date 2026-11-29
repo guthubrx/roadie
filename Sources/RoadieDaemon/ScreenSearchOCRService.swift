@@ -179,7 +179,11 @@ public enum ScreenSearchOCRService {
     /// Utilise `ignoreShadowsSingleWindow = true` et `scalesToFit = true` afin que l'image capturée
     /// corresponde exactement 1:1 à `window.frame` (sans marge d'ombre ni bande vide sur écran 1x).
     /// Appelée uniquement depuis les fils de scan hors `@MainActor` ; bornée à 750 ms.
-    public static func captureWindowImage(windowID: CGWindowID, preloadedWindow: SCWindow? = nil) -> CGImage? {
+    public static func captureWindowImage(
+        windowID: CGWindowID,
+        preloadedWindow: SCWindow? = nil,
+        onScreenWindowsOnly: Bool = true
+    ) -> CGImage? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         final class Box: @unchecked Sendable { var image: CGImage? }
         final class WindowRef: @unchecked Sendable {
@@ -195,7 +199,7 @@ public enum ScreenSearchOCRService {
             if let preloaded = ref.window {
                 targetWindow = preloaded
             } else {
-                let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly)
                 targetWindow = content?.windows.first(where: { $0.windowID == windowID })
             }
             guard let window = targetWindow else { return }
@@ -213,12 +217,14 @@ public enum ScreenSearchOCRService {
             let downscale = min(1.0, 2560.0 / max(1.0, max(rawW, rawH)))
             config.width = max(1, Int((rawW * downscale).rounded()))
             config.height = max(1, Int((rawH * downscale).rounded()))
-            box.image = try? await SCScreenshotManager.captureImage(
+            if let captured = try? await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: config
-            )
+            ) {
+                box.image = captured.detachedSRGBBitmapCopy() ?? captured
+            }
         }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(750))
+        _ = semaphore.wait(timeout: .now() + .milliseconds(1000))
         return box.image
     }
 

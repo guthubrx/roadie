@@ -46,13 +46,17 @@ public final class CommandSocketServer: @unchecked Sendable {
     public let path: String
     private let listenFD: Int32
     private let router: CLICommandRouter
+    /// SnapshotService en lecture seule capturé au démarrage pour exécuter `roadie agent …` hors `@MainActor` (Spec 173).
+    private let backgroundService: SnapshotService
     private let queue = DispatchQueue(label: "com.roadie.command-socket")
+    private let agentQueue = DispatchQueue(label: "com.roadie.command-socket.agent", qos: .userInitiated, attributes: .concurrent)
     private var source: DispatchSourceRead?
 
-    private init(path: String, listenFD: Int32, router: CLICommandRouter) {
+    private init(path: String, listenFD: Int32, router: CLICommandRouter, backgroundService: SnapshotService) {
         self.path = path
         self.listenFD = listenFD
         self.router = router
+        self.backgroundService = backgroundService
     }
 
     /// Ouvre le socket et commence à servir. `nil` (avec message sur stderr) si l'ouverture échoue :
@@ -62,7 +66,12 @@ public final class CommandSocketServer: @unchecked Sendable {
     public static func start(router: CLICommandRouter, path: String = defaultPath) -> CommandSocketServer? {
         running?.stop()
         guard let fd = listen(at: path) else { return nil }
-        let server = CommandSocketServer(path: path, listenFD: fd, router: router)
+        let server = CommandSocketServer(
+            path: path,
+            listenFD: fd,
+            router: router,
+            backgroundService: router.backgroundSnapshotService()
+        )
         server.resume()
         running = server
         return server
@@ -126,28 +135,63 @@ public final class CommandSocketServer: @unchecked Sendable {
         return fd
     }
 
-    // Sur la file dédiée : accepte les connexions en attente, une à la fois.
+    // Sur la file dédiée : accepte les connexions en attente.
+    // Les commandes `agent` partent sur une file concurrente hors `@MainActor` (zéro gel WM).
     private func acceptPending() {
         while true {
             let client = accept(listenFD, nil, nil)
             guard client >= 0 else { return }
             serve(client)
-            close(client)
         }
     }
 
     private func serve(_ client: Int32) {
         CommandSocketIO.prepare(client)
         let deadline = Date().addingTimeInterval(Self.ioTimeout)
-        let response: CommandSocketResponse
         switch CommandSocketIO.readLine(client, limit: Self.maxRequestBytes, deadline: deadline) {
         case .line(let data):
-            response = respond(to: data)
+            guard let request = try? Self.decoder.decode(CommandSocketRequest.self, from: data) else {
+                writeResponse(CommandSocketResponse(exitCode: 64, stderr: "roadie: invalid request\n"), to: client)
+                close(client)
+                return
+            }
+            guard request.version == Self.protocolVersion else {
+                writeResponse(CommandSocketResponse(exitCode: 70, stderr: "roadie: protocol version \(request.version) not supported\n"), to: client)
+                close(client)
+                return
+            }
+            guard CLICommandRouter.isDaemonRouted(request.argv) else {
+                writeResponse(CommandSocketResponse(exitCode: 64, stderr: "roadie: command not accepted by roadied: \(request.argv.first ?? "")\n"), to: client)
+                close(client)
+                return
+            }
+            let argv = Self.resolvingPaths(request.argv, cwd: request.cwd)
+            if CLICommandRouter.isBackgroundDaemonCommand(argv) {
+                let bgService = self.backgroundService
+                agentQueue.async { [weak self] in
+                    defer { close(client) }
+                    let cli = AgentCommandRunner.run(args: Array(argv.dropFirst()), service: bgService)
+                    let response = CommandSocketResponse(exitCode: cli.exitCode, stdout: cli.stdout, stderr: cli.stderr)
+                    self?.writeResponse(response, to: client)
+                }
+                return
+            }
+            let router = self.router
+            let result = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { router.run(argv) }
+            }
+            let response = CommandSocketResponse(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
+            writeResponse(response, to: client)
+            close(client)
         case .tooLarge:
-            response = CommandSocketResponse(exitCode: 64, stderr: "roadie: request larger than \(Self.maxRequestBytes) bytes\n")
+            writeResponse(CommandSocketResponse(exitCode: 64, stderr: "roadie: request larger than \(Self.maxRequestBytes) bytes\n"), to: client)
+            close(client)
         case .failed:
-            return
+            close(client)
         }
+    }
+
+    private func writeResponse(_ response: CommandSocketResponse, to client: Int32) {
         let encoded: Data
         do {
             encoded = try Self.encoder.encode(response)
@@ -164,31 +208,18 @@ public final class CommandSocketServer: @unchecked Sendable {
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
 
-    private func respond(to data: Data) -> CommandSocketResponse {
-        guard let request = try? Self.decoder.decode(CommandSocketRequest.self, from: data) else {
-            return CommandSocketResponse(exitCode: 64, stderr: "roadie: invalid request\n")
-        }
-        guard request.version == Self.protocolVersion else {
-            return CommandSocketResponse(exitCode: 70, stderr: "roadie: protocol version \(request.version) not supported\n")
-        }
-        guard CLICommandRouter.isDaemonRouted(request.argv) else {
-            return CommandSocketResponse(exitCode: 64, stderr: "roadie: command not accepted by roadied: \(request.argv.first ?? "")\n")
-        }
-        let argv = Self.resolvingPaths(request.argv, cwd: request.cwd)
-        let router = self.router
-        let result = DispatchQueue.main.sync {
-            MainActor.assumeIsolated { router.run(argv) }
-        }
-        return CommandSocketResponse(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
-    }
-
-    /// `--config PATH` relatif : résolu depuis le répertoire du client, pas celui du daemon.
+    /// `--config PATH` et `--out PATH` relatifs : résolus depuis le répertoire du client, pas celui du daemon.
     static func resolvingPaths(_ argv: [String], cwd: String?) -> [String] {
-        guard let cwd, let index = argv.firstIndex(of: "--config"), argv.indices.contains(index + 1) else { return argv }
-        let value = argv[index + 1]
-        guard !value.hasPrefix("/"), !value.hasPrefix("~") else { return argv }
+        guard let cwd else { return argv }
         var resolved = argv
-        resolved[index + 1] = URL(fileURLWithPath: value, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)).path
+        for flag in ["--config", "--out"] {
+            if let index = resolved.firstIndex(of: flag), resolved.indices.contains(index + 1) {
+                let value = resolved[index + 1]
+                if !value.hasPrefix("/"), !value.hasPrefix("~") {
+                    resolved[index + 1] = URL(fileURLWithPath: value, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)).path
+                }
+            }
+        }
         return resolved
     }
 }
@@ -205,6 +236,21 @@ public enum CommandSocketClient {
 
     public static let connectTimeout: TimeInterval = 0.5
     public static let responseTimeout: TimeInterval = 5
+
+    /// Délai de réponse adapté : `agent find|read|capture` (15 s) et `agent wait --timeout N` (`min(130, N + 5)` s).
+    public static func responseTimeout(for argv: [String]) -> TimeInterval {
+        guard argv.first == "agent" else { return responseTimeout }
+        if argv.dropFirst().first == "wait" {
+            if let idx = argv.firstIndex(of: "--timeout"),
+               argv.indices.contains(idx + 1),
+               let parsed = Double(argv[idx + 1]),
+               parsed.isFinite, parsed > 0 {
+                return min(130, max(15, parsed + 5))
+            }
+            return 15
+        }
+        return 15
+    }
 
     public static var defaultLockPath: String {
         NSString(string: "~/.roadies/roadied.lock").expandingTildeInPath
@@ -239,11 +285,12 @@ public enum CommandSocketClient {
         case .heldByDaemon:
             break
         }
-        switch send(CommandSocketRequest(argv: argv, cwd: cwd), path: socketPath) {
+        let effectiveTimeout = Self.responseTimeout(for: argv)
+        switch send(CommandSocketRequest(argv: argv, cwd: cwd), path: socketPath, responseTimeout: effectiveTimeout) {
         case .unreachable:
             return CLIResponse(exitCode: 69, stderr: "roadie: roadied is running but does not accept commands on \(socketPath); see roadie doctor\n")
         case .noResponse:
-            return CLIResponse(exitCode: 75, stderr: "roadie: roadied did not answer within \(Int(responseTimeout)) s; the command may still run\n")
+            return CLIResponse(exitCode: 75, stderr: "roadie: roadied did not answer within \(Int(effectiveTimeout)) s; the command may still run\n")
         case .response(let response) where response.version != CommandSocketServer.protocolVersion:
             return CLIResponse(exitCode: 69, stderr: "roadie: roadied speaks protocol \(response.version), expected \(CommandSocketServer.protocolVersion); run roadie daemon restart\n")
         case .response(let response):

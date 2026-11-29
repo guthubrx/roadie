@@ -129,6 +129,11 @@ public final class CLICommandRouter {
         self.launcherHistoryPath = launcherHistoryPath
     }
 
+    /// SnapshotService en lecture seule destiné aux commandes exécutées hors `@MainActor` (`roadie agent …`, Spec 173).
+    func backgroundSnapshotService() -> SnapshotService {
+        makeService(true)
+    }
+
     /// Service par défaut. Une lecture n'écrit pas l'état et ne fait pas suivre le focus par la
     /// stage (FR-009) : `UserInputActivity` sans moniteur refuse ce suivi.
     nonisolated public static func defaultService(readOnly: Bool) -> SnapshotService {
@@ -281,6 +286,7 @@ public final class CLICommandRouter {
         CLICommandSpec(usage: "toggle maximize|fullscreen|native-fullscreen"),
         CLICommandSpec(usage: "toggle floating"),
         CLICommandSpec(usage: "window display N|UUID|NAME [--window ID] [--follow|--no-follow]"),
+        CLICommandSpec(usage: "window resize [--window ID] --size WxH"),
         CLICommandSpec(usage: "window desktop N [--follow]"),
         CLICommandSpec(usage: "window swap left|right|up|down"),
         CLICommandSpec(usage: "window bookmark set|focus|jump|clear|list NAME"),
@@ -310,6 +316,10 @@ public final class CLICommandRouter {
         CLICommandSpec(usage: "balance"),
         CLICommandSpec(usage: "daemon health|heal [--json]"),
         CLICommandSpec(usage: "daemon restart"),
+        CLICommandSpec(usage: "agent find QUERY [--window ID] [--source ax|ocr|all] [--limit N] [--json]"),
+        CLICommandSpec(usage: "agent read [--window ID] [--source ax|ocr|all] [--rect X,Y,W,H] [--around TEXT [--occurrence N] [--pad PX|--pad-x PX --pad-y PX|--box WxH]] [--json]"),
+        CLICommandSpec(usage: "agent capture [--window ID] [--out PATH] [--rect X,Y,W,H] [--around TEXT [--occurrence N|union|all] [--pad PX|--pad-x PX --pad-y PX|--box WxH]] [--source ax|ocr|all] [--json]"),
+        CLICommandSpec(usage: "agent wait --text QUERY [--window ID] [--source ax|ocr|all] [--timeout S] [--interval S] [--absent] [--json]"),
     ]
 
     /// Texte d'aide, complet ou limité à une commande. `nil` si la commande est inconnue.
@@ -381,7 +391,7 @@ public final class CLICommandRouter {
         switch command {
         // `bookmark` : `set` lit la fenêtre active, donc l'Accessibilité du daemon. En local, un
         // raccourci Karabiner ne voyait aucune fenêtre (« no active tiled window »).
-        case "focus", "move", "warp", "wrap", "resize", "tab", "balance", "stage", "desktop", "display", "window", "layout", "rules", "query", "bookmark", "timer", "scratchpad", "clipboard", "snippet":
+        case "focus", "move", "warp", "wrap", "resize", "tab", "balance", "stage", "desktop", "display", "window", "layout", "rules", "query", "bookmark", "timer", "scratchpad", "clipboard", "snippet", "agent":
             return true
         // `floating` lit la fenêtre active : il faut l'Accessibilité du daemon (SPEC-047).
         case "toggle":
@@ -404,6 +414,13 @@ public final class CLICommandRouter {
         default:
             return false
         }
+    }
+
+    /// Commandes daemon longues ou de vision qui s'exécutent sur une file concurrente hors `@MainActor`
+    /// afin de ne jamais bloquer la boucle WM 120 Hz (Spec 173).
+    nonisolated public static func isBackgroundDaemonCommand(_ args: [String]) -> Bool {
+        guard let command = args.first, !args.contains("--help"), !args.contains("-h") else { return false }
+        return command == "agent"
     }
 
     private func dispatch(_ args: [String]) throws -> Int32 {
@@ -1130,6 +1147,11 @@ public final class CLICommandRouter {
             return try runModeCommand(args.dropFirst().first)
         case "window":
             return try runWindowCommand(Array(args.dropFirst()))
+        case "agent":
+            let response = AgentCommandRunner.run(args: Array(args.dropFirst()), service: service)
+            if !response.stdout.isEmpty { stdoutBuffer += response.stdout }
+            if !response.stderr.isEmpty { stderrBuffer += response.stderr }
+            return response.exitCode
         case "bookmark":
             return try runBookmarkCommand(Array(args.dropFirst()))
         case "desktop":
@@ -1774,6 +1796,23 @@ public final class CLICommandRouter {
                 windowID: options.windowID,
                 follow: options.follow
             )
+            return finish(result)
+        case "resize":
+            let tail = Array(args.dropFirst())
+            var targetID: WindowID?
+            if let rawWin = value(after: "--window", in: tail) {
+                guard let parsed = Self.windowID(rawWin) else {
+                    err("roadie: window resize expects a positive numeric --window id")
+                    return 64
+                }
+                targetID = parsed
+            }
+            let rawSize = value(after: "--size", in: tail) ?? tail.first(where: { !$0.hasPrefix("-") && $0 != value(after: "--window", in: tail) })
+            guard let rawSize, let size = AgentVisionGeometry.parseSize(rawSize) else {
+                err("roadie: window resize requires --size WxH (e.g. 1280x800)")
+                return 64
+            }
+            let result = WindowCommandService(service: service).resize(windowID: targetID, size: size)
             return finish(result)
         case "reset":
             let result = WindowCommandService(service: service).reset()

@@ -843,6 +843,11 @@ extension SettingsCatalog {
                   tr("Ajoute au menu les bureaux de destination.", "Adds destination desktops to the menu."), .bool, .bool(true)),
             entry(.avance, menu, "include_display_destinations", tr("Proposer les écrans", "Offer displays"),
                   tr("Ajoute au menu les écrans de destination.", "Adds destination displays to the menu."), .bool, .bool(true)),
+            entry(.avance, "agent", "enabled", tr("Activer l'accès agents IA (`roadie agent`)", "Enable AI agent access (`roadie agent`)"),
+                  tr("Autorise les commandes `roadie agent find|read|capture|wait` en lecture seule sur les fenêtres (actives ou sur stages inactives). Les gestionnaires de mots de passe et champs sécurisés restent toujours bloqués.", "Allows read-only `roadie agent find|read|capture|wait` commands on windows (active or on inactive stages). Password managers and secure text fields always remain blocked."),
+                  .bool, .bool(true)),
+            readOnlyEntry(.avance, "agent", "blocked_bundles", tr("Applications bloquées supplémentaires (agents IA)", "Additional blocked apps (AI agents)"),
+                          tr("Identifiants d'applications (bundle ID) refusés en plus de la liste noire intégrée des gestionnaires de mots de passe (KeePassXC, 1Password, Bitwarden, Trousseau…).", "Additional app bundle IDs blocked on top of the built-in password manager blacklist (KeePassXC, 1Password, Bitwarden, Keychain…).")),
         ]
     }()
 

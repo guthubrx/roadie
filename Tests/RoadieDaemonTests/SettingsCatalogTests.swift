@@ -23,9 +23,9 @@ struct SettingsCatalogTests {
         // Session 099 : touche des présentations. Sessions 101 à 105 : onze réglages de la barre (thème, place,
         // terminal, signets, tri, apprentissage, confirmation). Session 108 : douze touches de la barre.
         // Session 110 : Calculette ouverte par un calcul. Session 111 : ordre appris des verbes. Session 113 : mots-clés in et tags. Session 114 : historique web. Session 115 : réglages dans la barre et touche ⌘,. Session 119 : cinq réglages simples de la barre. Session 121 : icône du sélecteur et sa taille. Session 127 : langue de l'interface. Session 131 : trois modificateurs de Retour et style des fenêtres de workflow. Session 132 : fenêtres flottantes hors du rail. Session 133 : raccourci de la recherche à l'écran. Session 134 : fautes de frappe rattrapées, éléments à l'écran dans le lanceur. Session 136 : trois réglages des zones (le raccourci de la 135 retiré).
-        #expect(simple.count == 340) // Specs 168-171 : file_dialog_jump, history_arrow_navigation, ocr_fallback, ocr_fallback_threshold, display_profiles_enabled.
+        #expect(simple.count == 341) // Specs 168-173 : file_dialog_jump, history_arrow_navigation, ocr_fallback, ocr_fallback_threshold, display_profiles_enabled, agent.enabled.
         #expect(railSimple.count == 82)
-        #expect(simple.count - railSimple.count == 258)
+        #expect(simple.count - railSimple.count == 259)
     }
 
     @Test
@@ -84,7 +84,7 @@ struct SettingsCatalogTests {
             "switcher.excluded_bundles", "switcher.zone_click_excluded_bundles", "switcher.zone_clicks_per_app", "switcher.shortcuts",
             "target_mode.btt_pause_keys", "shortcuts",
             "target_mode.file_types", "target_mode.file_excluded_folders",
-            "clipboard.excluded_bundles", "snippets.items",
+            "clipboard.excluded_bundles", "snippets.items", "agent.blocked_bundles",
         ])
         for descriptor in SettingsCatalog.all where descriptor.collection != nil {
             #expect(descriptor.readOnlyReason == nil)
@@ -169,7 +169,7 @@ struct SettingsCatalogTests {
         let extra = described.subtracting(expected).sorted()
         #expect(missing.isEmpty, "clés du validateur sans descripteur : \(missing.joined(separator: ", "))")
         #expect(extra.isEmpty, "descripteurs sans clé connue du validateur : \(extra.joined(separator: ", "))")
-        #expect(expected.count == 340)
+        #expect(expected.count == 341)
     }
 
     // MARK: - Défauts

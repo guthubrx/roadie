@@ -84,6 +84,7 @@ enum SettingsOrganization {
             if id.contains("hooks") { return tr("Automatisations", "Automations") }
             return tr("Exceptions", "Exceptions")
         case .avance:
+            if d.tablePath == "agent" { return tr("Accès agents IA", "AI agent access") }
             if id.contains("record") { return tr("Enregistrement et macros", "Recording and macros") }
             if id.contains("titlebar") { return tr("Menu de la barre de titre", "Title bar menu") }
             return tr("Compatibilité et éléments des applications", "Compatibility and app elements")

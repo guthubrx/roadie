@@ -65,6 +65,7 @@ roadie focus back-and-forth
 roadie move left|right|up|down
 roadie warp left|right|up|down
 roadie resize left|right|up|down
+roadie window resize [--window ID] --size WxH
 roadie window display 2 [--window ID] [--follow|--no-follow]
 roadie window desktop 2 --follow
 roadie window close [WINDOW_ID]
@@ -170,6 +171,38 @@ Notes:
 - `restore snapshot` and `restore apply` remain available manually; the daemon also writes a snapshot on startup/clean exit.
 - the daemon restores hidden windows when it stops, and a watcher does it after a crash; `roadied run --yes --no-restore-safety` disables both.
 - `cleanup --dry-run` shows what would be deleted or rotated before doing anything.
+
+## AI Agents (Vision, Reading, And Waiting)
+
+These commands run inside the daemon off `@MainActor` so the window manager never freezes, and work on both active windows and windows parked on inactive Roadie stages. Everything stays 100% local and can be toggled in one click via `agent.enabled` (`Settings > General > Toggleable modules`). Password managers (`KeePassXC`, `1Password`, `Bitwarden`, `Keychain Access`, etc. + `[agent].blocked_bundles`) and `AXSecureTextField` nodes are always blocked.
+
+```bash
+# Find every occurrence of a text (AX + local Vision OCR) with 0..N-1 indices and window-relative rects
+roadie agent find "gap" --window 42 --json
+roadie agent find "gap" --window 42 --source ax|ocr|all --limit 20 --json
+
+# Read structured text from the whole window or a sub-region (zero image tokens)
+roadie agent read --window 42 --json
+roadie agent read --window 42 --rect 100,200,500,300 --json
+roadie agent read --window 42 --around "gap" --occurrence 0 --pad 160 --json
+
+# Capture a single window or a tight crop around a text match as PNG
+roadie agent capture --window 42 --around "gap" --box 500x300 --out /tmp/crop.png --json
+roadie agent capture --window 42 --around "gap" --occurrence 1 --pad-x 240 --pad-y 120 --out /tmp/crop.png --json
+roadie agent capture --window 42 --around "gap" --occurrence union --pad 40 --out /tmp/all-in-one.png --json
+roadie agent capture --window 42 --around "gap" --occurrence all --box 400x200 --out /tmp/match.png --json
+roadie agent capture --window 42 --rect 0,0,600,400 --out /tmp/zone.png --json
+
+# Wait for text to appear (or disappear with --absent) without polling loops in the agent
+roadie agent wait --window 42 --text "Export complete" --timeout 15 --interval 0.25 --json
+roadie agent wait --window 42 --text "Loading" --absent --timeout 15 --json
+```
+
+Notes:
+
+- **Multiple occurrences**: `agent find` returns all matches sorted top-to-bottom, left-to-right (`index: 0, 1, 2…`). By default `agent capture --around` crops occurrence `0` while reporting `matchCount`, `selectedOccurrence`, and `otherMatches` in JSON so the caller immediately sees all other matches; pass `--occurrence N`, `--occurrence union`, or `--occurrence all` to crop a specific match, their bounding union, or one PNG per match (`<base>-0.png`, `<base>-1.png`…).
+- **Custom crop sizing**: control the crop size with `--pad PX` (default `160`), `--pad-x PX --pad-y PX`, `--box WxH` (exact centered size), or `--rect X,Y,W,H` (window-relative coordinates).
+- **Inactive stages**: `visibility` reports `active`, `inactive_stage`, or `offscreen`. For Chromium/Electron windows on an inactive stage, `freshnessWarning` flags that the GPU surface may remain frozen while occluded.
 
 ## Displays, Desktops, And Stages
 
