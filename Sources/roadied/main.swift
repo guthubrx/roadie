@@ -432,9 +432,15 @@ func startTilerComponent(safetyNetInterval: Double, ticks: Int?, displaySettleSe
 
     FrameTransitionRuntime.shared.start()
     let maintainer = LayoutMaintainer()
-    let nativeResize = NativeResizeRuntime(service: service, minimums: { scope, snapshot in
-        maintainer.dividerMinimums(for: scope, in: snapshot)
-    })
+    let nativeResize = NativeResizeRuntime(
+        service: service,
+        minimums: { scope, snapshot in
+            maintainer.dividerMinimums(for: scope, in: snapshot)
+        },
+        onObservedSize: { windowID, size in
+            maintainer.observeAchievedSize(size, for: windowID)
+        }
+    )
     nativeResizeRuntime = nativeResize
     ShutdownRegistry.register { nativeResize.cancel(reason: "shutdown"); FrameTransitionRuntime.shared.stop() }
     // Les poignées appartiennent au processus écrivain, y compris en mode modulaire.

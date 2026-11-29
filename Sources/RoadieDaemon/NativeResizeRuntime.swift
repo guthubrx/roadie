@@ -42,6 +42,7 @@ public final class NativeResizeRuntime: NSObject {
     private let input: UserInputActivity
     private let generations: PlacementGeneration
     private let minimums: @MainActor (StageScope, DaemonSnapshot) -> [WindowID: CGSize]
+    private let onObservedSize: @MainActor (WindowID, CGSize) -> Void
     private let readFrame: @Sendable (WindowSnapshot) -> CGRect?
     private let automaticCadence: Bool
     private let events: EventLog
@@ -53,10 +54,12 @@ public final class NativeResizeRuntime: NSObject {
     public init(service: SnapshotService = SnapshotService(), input: UserInputActivity = .shared,
                 generations: PlacementGeneration = .shared, automaticCadence: Bool = true,
                 minimums: @escaping @MainActor (StageScope, DaemonSnapshot) -> [WindowID: CGSize] = { _, _ in [:] },
+                onObservedSize: @escaping @MainActor (WindowID, CGSize) -> Void = { _, _ in },
                 readFrame: @escaping @Sendable (WindowSnapshot) -> CGRect? = NativeResizeRuntime.visibleFrame,
                 events: EventLog = EventLog()) {
         self.service = service; self.input = input; self.generations = generations
         self.automaticCadence = automaticCadence; self.minimums = minimums
+        self.onObservedSize = onObservedSize
         self.readFrame = readFrame; self.events = events
     }
 
@@ -183,6 +186,7 @@ public final class NativeResizeRuntime: NSObject {
         current.observed = frame
         current.windows[current.window.id]?.frame = Rect(frame)
         service.publishNativeObservation(windowID: current.window.id, frame: frame)
+        onObservedSize(current.window.id, frame.size)
         guard let layout = current.prepared.layout(observedFrame: frame) else { return }
         if !current.confirmed {
             guard layout.tree != current.original else { return }

@@ -55,6 +55,22 @@ import RoadieCore
         let layout = try #require(resize.layout(observedFrame: frame))
         #expect(try #require(layout.frames[b]).width >= 400)
     }
+
+    @Test func shrinkingNativeSourceRefutesStaleMinimumOnSourceItself() throws {
+        // Reproduit un faux minimum géant enregistré sur la fenêtre redimensionnée elle-même :
+        // réduire `a` manuellement sous ce minimum doit faire suivre la voisine `b` sans blocage.
+        let tree = BSPTree.split(orientation: .vertical, ratio: 0.65, first: .leaf(a), second: .leaf(b))
+        let start = try #require(tree.place(in: area, innerGap: 10)[a])
+        let resize = try #require(BSPNativeResize(
+            tree: tree, windowID: a, in: area, innerGap: 10,
+            knownMinimums: [a: CGSize(width: start.width, height: start.height)]
+        ))
+        var shrunk = start
+        shrunk.size.width -= 200
+        let layout = try #require(resize.layout(observedFrame: shrunk))
+        #expect(abs((layout.frames[a]?.width ?? 0) - shrunk.width) <= 1)
+        #expect(abs((layout.frames[b]?.minX ?? 0) - (shrunk.maxX + 10)) <= 1)
+    }
 }
 
 @Suite struct Spec142NativeResizeCornersTests {

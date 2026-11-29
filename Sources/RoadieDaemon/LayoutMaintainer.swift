@@ -1573,13 +1573,33 @@ public final class LayoutMaintainer {
         let entriesByID = Dictionary(snapshot.windows.map { ($0.window.id, $0) }, uniquingKeysWith: { first, _ in first })
         // Un identifiant CG réutilisé, un autre stage ou un autre mode ne prouvent pas
         // le minimum appris. Les contraintes des voisines encore valables restent actives.
-        treeMinimums = treeMinimums.filter { id, minimum in
-            guard let entry = entriesByID[id] else { return false }
-            return entry.window.pid == minimum.pid && entry.window.bundleID == minimum.bundleID
-                && entry.scope == minimum.scope
-                && snapshot.state.stage(scope: minimum.scope)?.mode == minimum.mode
-                && entry.window.furniture?.isNativeFullscreen != true
+        // Une taille réelle plus petite observée sur une fenêtre visible réfute aussi un ancien
+        // minimum trop grand (ex. resize natif direct ou fin d'une contrainte transitoire).
+        var updatedMinimums: [WindowID: TreeMinimum] = [:]
+        for (id, var minimum) in treeMinimums {
+            guard let entry = entriesByID[id],
+                  entry.window.pid == minimum.pid,
+                  entry.window.bundleID == minimum.bundleID,
+                  entry.scope == minimum.scope,
+                  snapshot.state.stage(scope: minimum.scope)?.mode == minimum.mode,
+                  entry.window.furniture?.isNativeFullscreen != true
+            else { continue }
+            let observed = entry.window.frame.cgRect
+            if entry.window.isOnScreen,
+               !HiddenWindowPlacement.isHidden(observed, in: snapshot.displays) {
+                if observed.width < minimum.size.width - LayoutTolerance.frameMatch {
+                    minimum.size.width = max(LayoutTolerance.minimumTileSide, observed.width)
+                }
+                if observed.height < minimum.size.height - LayoutTolerance.frameMatch {
+                    minimum.size.height = max(LayoutTolerance.minimumTileSide, observed.height)
+                }
+            }
+            if minimum.size.width <= LayoutTolerance.minimumTileSide && minimum.size.height <= LayoutTolerance.minimumTileSide {
+                continue
+            }
+            updatedMinimums[id] = minimum
         }
+        treeMinimums = updatedMinimums
         var snappedWindowID: WindowID?
         if let gesture, let raw = gesture.windowID,
            let entry = entriesByID[WindowID(rawValue: raw)],
@@ -1819,6 +1839,16 @@ public final class LayoutMaintainer {
             // La lecture AX peut rendre la main après une nouvelle écriture. Sa réponse
             // ne peut confirmer que la demande présente au début de cette lecture.
             guard generation == generations.current, writtenFrames.entry(for: id) == written else { continue }
+            // Si la relecture correspond à une image intermédiaire d'animation écrite par Roadie
+            // (ex. transition lente sur Firefox/Electron), ce n'est pas un refus de taille minimale :
+            // on efface ce faux refus pour laisser la cible finale être réécrite proprement.
+            if let readBack = written.readBack,
+               writtenFrames.matchesRecentIntermediate(windowID: id, frame: readBack, now: now),
+               Self.matches(observed, readBack) {
+                writtenFrames.forget(windowID: id)
+                refusalReadRetryAt[id] = nil
+                continue
+            }
             writtenFrames.confirmRefusal(windowID: id, observed: observed, at: now, generation: generation)
             // Lecture qui ne tranche pas (ni demandée ni relue) : retentée plus tard, pas en boucle.
             let stillPending = writtenFrames.entry(for: id).map { $0.hasRefusal && $0.refusalConfirmedAt == nil } ?? false
@@ -2211,6 +2241,28 @@ public final class LayoutMaintainer {
             pending.targets[id] = target
         }
         pendingStability = pending
+    }
+
+    /// Réfute un ancien minimum enregistré sur `windowID` lorsqu'un resize natif observe
+    /// une taille réellement atteinte plus petite. O(1).
+    public func observeAchievedSize(_ size: CGSize, for windowID: WindowID) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              var minimum = treeMinimums[windowID] else { return }
+        var changed = false
+        if size.width < minimum.size.width - LayoutTolerance.frameMatch {
+            minimum.size.width = max(LayoutTolerance.minimumTileSide, size.width)
+            changed = true
+        }
+        if size.height < minimum.size.height - LayoutTolerance.frameMatch {
+            minimum.size.height = max(LayoutTolerance.minimumTileSide, size.height)
+            changed = true
+        }
+        guard changed else { return }
+        if minimum.size.width <= LayoutTolerance.minimumTileSide && minimum.size.height <= LayoutTolerance.minimumTileSide {
+            treeMinimums.removeValue(forKey: windowID)
+        } else {
+            treeMinimums[windowID] = minimum
+        }
     }
 
     /// Contraintes confirmées du tiler, partagées avec les prises explicites. O(w).

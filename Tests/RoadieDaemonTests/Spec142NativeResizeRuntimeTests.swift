@@ -292,4 +292,45 @@ private final class Native142Backend: SystemSnapshotProviding, WindowFrameWritin
             startFrame: f.source.frame.cgRect, startedAt: Date(), didDrag: true), snapshot: f.snapshot))
     }
 
+    @Test func animationIntermediateReadBackIsNeverConfirmedAsMinimumSizeRefusal() {
+        let registry = WrittenFrameRegistry()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let intermediate = CGRect(x: 3314, y: -719, width: 2321, height: 1605)
+        let finalRequested = CGRect(x: 3895, y: -499, width: 1739, height: 1385)
+        registry.recordIntermediateEcho(windowID: 377712, requested: intermediate, readBack: intermediate, at: t0)
+        registry.record(windowID: 377712, requested: finalRequested, readBack: intermediate, generation: 5119, at: t0.addingTimeInterval(0.02))
+
+        #expect(registry.matchesRecentIntermediate(windowID: 377712, frame: intermediate, now: t0.addingTimeInterval(0.15)))
+        #expect(!registry.confirmRefusal(windowID: 377712, observed: intermediate, at: t0.addingTimeInterval(0.15), generation: 5119))
+        #expect(registry.entry(for: 377712)?.refusalConfirmedAt == nil)
+    }
+
+    @Test func nativeResizeShrinkingBelowStaleMinimumSavesAndNotifiesObservedSize() async throws {
+        let f = try Native142Fixture(); defer { f.clean() }
+        var observedSizes: [(WindowID, CGSize)] = []
+        let backend = f.backend
+        let staleMin = f.source.frame.cgRect.size
+        f.runtime = NativeResizeRuntime(
+            service: f.service,
+            input: f.input,
+            generations: f.generations,
+            automaticCadence: false,
+            minimums: { _, _ in [f.source.id: staleMin] },
+            onObservedSize: { id, size in observedSizes.append((id, size)) },
+            readFrame: { backend.readFrame(of: $0) },
+            events: EventLog(path: f.directory.appendingPathComponent("events-stale.jsonl").path)
+        )
+        f.input.observeGestures(target: { [source = f.source] _ in (source.id.rawValue, source.frame.cgRect) },
+                                onRelease: { [weak runtime = f.runtime] _ in runtime?.end() })
+        try f.begin()
+        let shrunk = f.frame(wider: -140)
+        f.backend.move(f.source.id, to: shrunk)
+        #expect(await f.waitFor { f.backend.requests.contains { abs($0.1.minX - (shrunk.maxX + 10)) <= 1 } })
+        #expect(observedSizes.contains { $0.0 == f.source.id && abs($0.1.width - shrunk.width) <= 1 })
+        f.input.mouseUp(leftButton: true)
+        #expect(await f.waitFor { !f.runtime.isHoldingLayout })
+        let savedFrames = try #require(f.store.state().bspTree(for: f.scope)?.place(in: f.backend.screen.visibleFrame.cgRect, innerGap: 10))
+        #expect(abs((savedFrames[f.source.id]?.width ?? 0) - shrunk.width) <= 1)
+    }
+
 }

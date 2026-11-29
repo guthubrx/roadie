@@ -5,6 +5,7 @@ jour et les limites connues ; les README décrivent la version courante.
 
 ## Non publié
 
+- Resize manuel fiabilisé contre les faux minima d'animation : empêche `WrittenFrameRegistry` / `LayoutMaintainer` de confirmer une image intermédiaire d'animation (`outsideBudget`) relue en retard (ex. sortie de zoom Firefox) comme taille minimale permanente (`treeMinimums`), empêche `BSPNativeResize` de brider la fenêtre que l'utilisateur est lui-même en train de réduire sous un ancien minimum enregistré, et réfute automatiquement tout `treeMinimums` dès qu'un resize natif (`NativeResizeRuntime`) ou un relevé réel observe une taille plus petite.
 - Placement silencieux ciblé, règles ponctuelles `rules add-once` et `query stages` enrichi (Spec 172) :
   - `roadie stage assign` et `roadie stage assign-position` acceptent désormais `--window <WINDOW_ID>`, `--display <INDEX|UUID|NOM>`, `--stage-position <1..N>` et `--follow|--no-follow` : déplacement silencieux vers une stage inactive d'un autre écran sans bascule de stage active, sans vol de focus et sans création de stage parasite sur l'écran courant.
   - `roadie window display <INDEX|UUID|NOM>` accepte `--window <WINDOW_ID>` et `--follow|--no-follow`, résout par indice/UUID/nom et corrige l'échec `attempted=0 applied=0` (code 1) sur une fenêtre fraîchement ouverte (ex. Chrome/Playwright).

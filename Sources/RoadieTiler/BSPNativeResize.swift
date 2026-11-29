@@ -22,6 +22,7 @@ public struct BSPNativeResize: Sendable {
     }
 
     private let root: Node
+    private let sourceWindowID: WindowID
     private let startFrame: CGRect
     private let container: CGRect
     private let gap: CGFloat
@@ -39,6 +40,7 @@ public struct BSPNativeResize: Sendable {
         let projected = tree.projected(excluding: absent)
         let frames = projected.place(in: container, innerGap: innerGap, tabBarHeight: tabBarHeight)
         guard let placed = frames[windowID], Self.valid(container), Self.valid(startFrame ?? placed) else { return nil }
+        self.sourceWindowID = windowID
         self.startFrame = startFrame ?? placed
         self.container = container
         self.tabBarHeight = tabBarHeight
@@ -112,12 +114,21 @@ public struct BSPNativeResize: Sendable {
             if abs(frame.maxY - startFrame.maxY) > 0.5 { edges.insert(.down) }
         }
         // Minima en postordre une fois ; pas de calcul de sous-arbre répété dans la descente.
+        // Si l'utilisateur réduit lui-même `sourceWindowID` sous un ancien minimum enregistré,
+        // la taille réellement observée réfute ce minimum sur la source sans affaiblir les voisines.
         var minimums: [Int: CGSize] = [:]
+        func effectiveMinimum(for id: WindowID, stored size: CGSize) -> CGSize {
+            guard id == sourceWindowID else { return size }
+            return CGSize(width: min(size.width, frame.width), height: min(size.height, frame.height))
+        }
         func minimum(_ node: Node) -> CGSize {
             switch node {
             case .empty: return .zero
-            case let .leaf(_, size): return size
-            case let .tabGroup(_, _, _, size): return size
+            case let .leaf(id, size):
+                return effectiveMinimum(for: id, stored: size)
+            case let .tabGroup(_, _, visibleIDs, size):
+                guard visibleIDs.contains(sourceWindowID) else { return size }
+                return CGSize(width: min(size.width, frame.width), height: min(size.height, frame.height + sourceTopBarOffset))
             case let .split(id, orientation, _, a, b):
                 let x = minimum(a), y = minimum(b)
                 let size: CGSize
@@ -136,8 +147,11 @@ public struct BSPNativeResize: Sendable {
         func cachedMinimum(_ node: Node) -> CGSize {
             switch node {
             case .empty: .zero
-            case let .leaf(_, size): size
-            case let .tabGroup(_, _, _, size): size
+            case let .leaf(id, size): effectiveMinimum(for: id, stored: size)
+            case let .tabGroup(_, _, visibleIDs, size):
+                visibleIDs.contains(sourceWindowID)
+                    ? CGSize(width: min(size.width, frame.width), height: min(size.height, frame.height + sourceTopBarOffset))
+                    : size
             case let .split(id, _, _, _, _): minimums[id] ?? .zero
             }
         }

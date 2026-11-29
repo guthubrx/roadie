@@ -180,6 +180,18 @@ public final class WrittenFrameRegistry: @unchecked Sendable {
         }
     }
 
+    /// Vrai si `frame` correspond à une image intermédiaire d'animation récemment écrite par Roadie
+    /// pour cette fenêtre (`PlacementGeneration.outsideBudget`). Un cadre intermédiaire d'animation
+    /// relue en retard ne prouve jamais une taille minimale intrinsèque de l'application. O(1).
+    public func matchesRecentIntermediate(windowID: UInt32, frame: CGRect, now: Date) -> Bool {
+        lock.withLock {
+            pruneHistory(windowID: windowID, now: now)
+            return (history[windowID] ?? []).contains {
+                $0.generation == PlacementGeneration.outsideBudget && Self.matches($0.frame, frame)
+            }
+        }
+    }
+
     private func confirmRefusalLocked(windowID: UInt32, observed: CGRect, at date: Date) -> Bool {
         guard let entry = entries[windowID], entry.hasRefusal, entry.refusalConfirmedAt == nil,
               let readBack = entry.readBack, date >= entry.writtenAt
@@ -189,6 +201,12 @@ public final class WrittenFrameRegistry: @unchecked Sendable {
             return false
         }
         guard Self.matches(observed, readBack) else { return false }
+        pruneHistory(windowID: windowID, now: date)
+        if (history[windowID] ?? []).contains(where: {
+            $0.generation == PlacementGeneration.outsideBudget && Self.matches($0.frame, readBack)
+        }) {
+            return false
+        }
         entries[windowID]?.refusalConfirmedAt = date
         return true
     }
