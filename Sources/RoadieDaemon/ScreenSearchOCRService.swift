@@ -284,7 +284,11 @@ public enum ScreenSearchOCRService {
         }
 
         let observations = request.results ?? []
-        let existingFrames = existingTargets.compactMap { $0.clickFrame ?? $0.frame }
+        let existingIndexed: [(frame: Rect, compactMatch: String)] = existingTargets.compactMap { target in
+            guard let frame = target.clickFrame ?? target.frame else { return nil }
+            let combined = TargetSearchModel.compact(target.matchText + " " + (target.searchText ?? ""))
+            return (frame, combined)
+        }
         let subtitle = appName.isEmpty ? "OCR" : "OCR · \(appName)"
         var retained: [RoadieTarget] = []
         retained.reserveCapacity(min(observations.count, maxTargets))
@@ -296,10 +300,16 @@ public enum ScreenSearchOCRService {
             guard text.count >= 2 else { continue }
             let frame = normalizedBoxToAXRect(observation.boundingBox, in: windowFrame)
             guard frame.width >= 6, frame.height >= 6 else { continue }
-            // Ne déduplique que contre un contrôle AX de taille comparable (bouton/onglet),
-            // jamais contre un grand conteneur (bulle de discussion, panneau, carte) afin de
-            // conserver un surlignage précis au mot près.
-            guard !overlapsExisting(frame, existingFrames: existingFrames) else { continue }
+            // Ne déduplique que contre un contrôle AX de taille comparable au même endroit
+            // qui expose DÉJÀ ce texte (évite qu'une ligne/cellule AX sans titre dans
+            // Thunderbird, Outlook ou Teams n'efface le texte lu par Vision).
+            let compactText = TargetSearchModel.compact(text)
+            let duplicatedByAX = existingIndexed.contains { existing in
+                overlapsExisting(frame, existingFrames: [existing.frame])
+                    && !compactText.isEmpty
+                    && existing.compactMatch.contains(compactText)
+            }
+            guard !duplicatedByAX else { continue }
 
             let id = "app:\(pid)/ocr:\(windowID)/\(index)"
             if let wordMap {
@@ -347,7 +357,7 @@ public enum ScreenSearchOCRService {
         guard shouldRunOCR(config: config, existingAXCount: existingTargets.count) else { return ([], nil) }
         guard windowFrame.width >= 40, windowFrame.height >= 40 else { return ([], nil) }
         guard let image = captureWindowImage(windowID: windowID, preloadedWindow: preloadedWindow) else { return ([], nil) }
-        let ocrCap = min(240, max(120, config.maxTargets))
+        let ocrCap = min(500, max(350, config.maxTargets * 2))
         let result = recognize(
             image: image,
             windowFrame: windowFrame,

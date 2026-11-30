@@ -6,7 +6,9 @@ public struct TargetSearchModel: Equatable, Sendable {
     /// Délai pour reconnaître deux Retour comme un double-clic : le premier est différé d'autant.
     public static let doubleReturnInterval: TimeInterval = 0.35
     /// Cibles gardées au plus ; les étiquettes de cette réserve sont données dans l'ordre d'arrivée.
-    public static let maxTargets = 500
+    /// Dimensionné pour couvrir plusieurs fenêtres denses en AX + OCR Vision multi-écrans sans tronquer
+    /// les fenêtres arrivant en 2e ou 3e position (Spec 169).
+    public static let maxTargets = 2500
 
     /// Triées par rang ; à rang égal, par ordre d'arrivée.
     public private(set) var targets: [RoadieTarget] = []

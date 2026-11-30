@@ -624,8 +624,33 @@ public struct LiveAppTargetProvider: AppTargetProviding, Sendable {
         }
     }
 
-    /// Fenêtres normales à l'écran (couche 0), de l'avant vers l'arrière, hors fenêtres de Roadie.
+    /// Vrai si une fenêtre CG est parquée hors écran par Roadie (stage inactive à `virtualMaxX - 1`,
+    /// ou zone visible sur l'ensemble des écrans inférieure à 20×20 pt). O(d), d = nombre d'écrans.
+    static func isParkedOffDisplays(_ frame: CGRect, displayRects: [CGRect]) -> Bool {
+        guard !displayRects.isEmpty else { return false }
+        if let virtualMaxX = displayRects.map(\.maxX).max(),
+           abs(frame.minX - (virtualMaxX - 1)) <= 8 {
+            return true
+        }
+        let hasVisibleIntersection = displayRects.contains { display in
+            let inter = frame.intersection(display)
+            return !inter.isNull && inter.width >= 20 && inter.height >= 20
+        }
+        return !hasVisibleIntersection
+    }
+
+    private static func activeDisplayRects() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
+    }
+
+    /// Fenêtres normales réellement visibles à l'écran (couche 0), de l'avant vers l'arrière,
+    /// hors fenêtres de Roadie et hors fenêtres parquées sur des stages inactives.
     private static func visibleWindows() -> [(id: CGWindowID, pid: pid_t, frame: Rect)] {
+        let displayRects = activeDisplayRects()
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -639,7 +664,8 @@ public struct LiveAppTargetProvider: AppTargetProviding, Sendable {
                   !["roadied", "roadie"].contains(info[kCGWindowOwnerName as String] as? String ?? ""),
                   let bounds = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.width > 40, rect.height > 40
+                  rect.width > 40, rect.height > 40,
+                  !isParkedOffDisplays(rect, displayRects: displayRects)
             else { return nil }
             return (id, pid, Rect(rect))
         }

@@ -214,4 +214,67 @@ struct Spec169ScreenSearchOCRTests {
         #expect(pairFrame.width > wordFrame.width)
         #expect(pairFrame.x < wordFrame.x)
     }
+
+    @Test func parkedInactiveWindowsAreExcludedAndSearchModelRetainsMultiWindowOCR() {
+        let displays = [
+            CGRect(x: 0, y: 0, width: 1800, height: 1169),
+            CGRect(x: 1800, y: -1266, width: 3840, height: 2160),
+        ]
+        // Fenêtre parquée sur stage inactive à x = virtualMaxX - 1 = 5639 -> ignorée
+        #expect(LiveAppTargetProvider.isParkedOffDisplays(CGRect(x: 5639, y: -1228, width: 2382, height: 1052), displayRects: displays))
+        #expect(LiveAppTargetProvider.isParkedOffDisplays(CGRect(x: 5639, y: 38, width: 1650, height: 1123), displayRects: displays))
+        // Fenêtres réellement visibles (écran principal + écran externe à y négatif) -> conservées
+        #expect(!LiveAppTargetProvider.isParkedOffDisplays(CGRect(x: 150, y: 38, width: 1650, height: 1123), displayRects: displays))
+        #expect(!LiveAppTargetProvider.isParkedOffDisplays(CGRect(x: 4239, y: -1228, width: 1395, height: 2114), displayRects: displays))
+
+        // TargetSearchModel ne tronque plus les fenêtres OCR au-delà de 500 cibles cumulées
+        var model = TargetSearchModel(targets: [])
+        let makeBatch: (Int, Int, String) -> [RoadieTarget] = { winID, count, marker in
+            (0..<count).map { idx in
+                let title = idx == count - 1 ? marker : "Item \(winID)-\(idx)"
+                return RoadieTarget(
+                    id: "app:\(winID)/ocr:\(winID)/\(idx)",
+                    kind: .appElement,
+                    title: title,
+                    subtitle: "OCR",
+                    source: .app,
+                    matchText: RoadieTarget.normalizedMatchText([title]),
+                    scope: TargetScopeSnapshot(windowId: UInt32(winID)),
+                    frame: Rect(x: 100, y: Double(idx * 20), width: 200, height: 16),
+                    actions: [.click]
+                )
+            }
+        }
+        model.append(makeBatch(50, 260, "T3Code"), rank: { _ in 1 })
+        model.append(makeBatch(98, 260, "Thunderbird"), rank: { _ in 2 })
+        model.append(makeBatch(162, 260, "Lycée et Collège Henri IV"), rank: { _ in 3 })
+        #expect(model.targets.count == 780)
+        model.type("lycee")
+        #expect(model.matches.contains(where: { $0.title == "Lycée et Collège Henri IV" }))
+    }
+
+    @Test func ocrDoesNotDropWordWhenOverlappingAXTargetLacksThatText() throws {
+        let img = try #require(renderSyntheticWindowImage(width: 1200, height: 400, labels: [("Lycee Henri IV", 120, 180)]))
+        let winFrame = Rect(x: 0, y: 0, width: 1200, height: 400)
+        // Une ligne AX générique sans le texte réel au même endroit ne doit PAS supprimer la cible OCR
+        let genericAXRow = RoadieTarget(
+            id: "app:10/ax:1",
+            kind: .appElement,
+            title: "Row 365",
+            source: .app,
+            matchText: RoadieTarget.normalizedMatchText(["Row 365"]),
+            scope: TargetScopeSnapshot(windowId: 162),
+            frame: Rect(x: 100, y: 170, width: 260, height: 52),
+            actions: [.click]
+        )
+        let res = ScreenSearchOCRService.recognize(
+            image: img,
+            windowFrame: winFrame,
+            windowID: 162,
+            pid: 10,
+            appName: "Firefox",
+            existingTargets: [genericAXRow]
+        )
+        #expect(res.targets.contains(where: { $0.matchText.contains("lycee") }))
+    }
 }
