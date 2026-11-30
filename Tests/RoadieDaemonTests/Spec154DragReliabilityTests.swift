@@ -188,6 +188,33 @@ import RoadieCore
         #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
     }
 
+    @Test func windowServerCursorAtClickPointDoesNotBlockResizeOrDrag() throws {
+        let f = try Drag143Fixture(); defer { f.clean() }
+        var snapshot = f.context.snapshot
+        let frame = f.original(f.source)
+        let edgePoint = CGPoint(x: frame.midX, y: frame.maxY - 1)
+        let cursor = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 3),
+                pid: 150,
+                appName: "Window Server",
+                bundleID: "",
+                title: "Cursor",
+                frame: Rect(CGRect(x: edgePoint.x - 10, y: edgePoint.y - 10, width: 28, height: 40)),
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil
+            ),
+            scope: nil
+        )
+        snapshot.windows.insert(cursor, at: 0)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
+        #expect(FocusFollowsMousePicker.targetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
+        #expect(ModifierWindowRuntime.target(at: edgePoint, snapshot: snapshot)?.window.id == f.source)
+    }
+
     @Test func lotLDropPreviewMakeContextReusesCachedGestureSnapshotWhenAvailable() throws {
         let f = try Drag143Fixture(); defer { f.clean() }
         // Préchauffer le cache valide via un relevé partagé.
