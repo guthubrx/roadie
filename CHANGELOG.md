@@ -5,6 +5,7 @@ jour et les limites connues ; les README décrivent la version courante.
 
 ## Non publié
 
+- Resize natif et glisser-déposer préservés pendant un partage d'écran (ex. bordure plein écran `Sharing Indicator` de Microsoft Teams) : `WindowSnapshot.isPointerPassthrough` laisse désormais passer les clics à travers les calques plein écran non interactifs (hors couche 0, sans rôle/sous-rôle/mobilier AX et couvrant exactement un écran), tout en conservant bloquants les vrais panneaux flottants (comme la barre de contrôle de partage).
 - Vision, lecture, capture chirurgicale et attente réactive pour agents IA (`roadie agent`, `window resize`, Spec 173) :
   - `roadie agent find`, `roadie agent read`, `roadie agent capture` et `roadie agent wait` exécutés hors `@MainActor` sur une file concurrente dédiée du socket daemon (`CommandSocketServer.agentQueue`, zéro gel de la boucle WM 120 Hz, délai client dynamique jusqu'à `130 s` pour `wait`, résolution relative de `--out`), fonctionnant sur les fenêtres actives **et** sur celles parquées dans des stages inactives (`onScreenWindowsOnly: false`, scan AX monocible sans rejet `isCovered`, buffers `IOSurface` détachés via `detachedSRGBBitmapCopy()`, `visibility` + `freshnessWarning` sur Chromium/Electron inactif).
   - Gestion complète des occurrences multiples (`index: 0..N-1` triés haut→bas / gauche→droite, `--occurrence 0|N|union|all`, `matchCount` et `otherMatches` systématiques) et contrôle précis de la zone (`--pad`, `--pad-x`/`--pad-y`, `--box WxH`, `--rect X,Y,W,H`).

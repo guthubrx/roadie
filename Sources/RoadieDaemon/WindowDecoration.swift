@@ -11,10 +11,16 @@ extension WindowSnapshot {
             && title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Le fond sans sous-rôle de Notification Center laisse passer les clics macOS.
-    /// Un vrai panneau, même de cette application, reste un obstacle. O(d), d = écrans.
+    /// Le fond sans sous-rôle de Notification Center et les calques plein écran non interactifs
+    /// (ex. bordure de partage d'écran Microsoft Teams « Sharing Indicator » : hors couche 0,
+    /// sans élément AX ni mobilier, couvrant exactement un écran) laissent passer les clics macOS.
+    /// Un vrai panneau (cadre partiel, rôle/sous-rôle AX ou mobilier connu) reste un obstacle. O(d), d = écrans.
     func isPointerPassthrough(in displays: [DisplaySnapshot]) -> Bool {
-        isKnownBorderDecoration || (bundleID == "com.apple.notificationcenterui"
-            && !isTileCandidate && subrole == nil && displays.contains { $0.frame == frame })
+        if isKnownBorderDecoration { return true }
+        guard !isTileCandidate, subrole == nil, displays.contains(where: { $0.frame == frame }) else {
+            return false
+        }
+        if bundleID == "com.apple.notificationcenterui" { return true }
+        return role == nil && furniture == nil
     }
 }

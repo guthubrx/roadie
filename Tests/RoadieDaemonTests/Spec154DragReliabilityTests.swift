@@ -1,4 +1,5 @@
 import AppKit
+import RoadieAX
 import Testing
 import RoadieCore
 @testable import RoadieDaemon
@@ -136,6 +137,55 @@ import RoadieCore
         #expect(WindowDragReorderController.dragSourceWindow(atAXPoint: point, in: snapshot) == nil)
         #expect(FocusFollowsMousePicker.gestureTargetWindow(at: point, in: snapshot) == nil)
         #expect(FocusFollowsMousePicker.targetWindow(at: point, in: snapshot) == nil)
+    }
+
+    @Test func screenSharingIndicatorOverlayDoesNotBlockResizeOrDrag() throws {
+        let f = try Drag143Fixture(); defer { f.clean() }
+        var snapshot = f.context.snapshot
+        let sharingBorder = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 8170),
+                pid: 9999,
+                appName: "Microsoft Teams ModuleHost",
+                bundleID: "com.microsoft.teams2.modulehost",
+                title: "Sharing Indicator",
+                frame: snapshot.displays[0].frame,
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil
+            ),
+            scope: nil
+        )
+        snapshot.windows.insert(sharingBorder, at: 0)
+        let frame = f.original(f.source)
+        let titlePoint = CGPoint(x: frame.midX, y: frame.minY + 12)
+        let edgePoint = CGPoint(x: frame.maxX - 1, y: frame.midY)
+        #expect(WindowDragReorderController.dragSourceWindow(atAXPoint: titlePoint, in: snapshot)?.window.id == f.source)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
+        #expect(FocusFollowsMousePicker.targetWindow(at: titlePoint, in: snapshot)?.window.id == f.source)
+
+        // Une vraie barre de contrôle flottante (cadre partiel) reste bloquante sous le curseur.
+        let controlBar = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 8165),
+                pid: 9998,
+                appName: "Microsoft Teams",
+                bundleID: "com.microsoft.teams2",
+                title: "Sharing control bar",
+                frame: Rect(CGRect(x: titlePoint.x - 160, y: titlePoint.y - 10, width: 327, height: 39)),
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil
+            ),
+            scope: nil
+        )
+        snapshot.windows.insert(controlBar, at: 0)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: titlePoint, in: snapshot) == nil)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
     }
 
     @Test func lotLDropPreviewMakeContextReusesCachedGestureSnapshotWhenAvailable() throws {
