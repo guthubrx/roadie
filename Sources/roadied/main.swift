@@ -599,6 +599,25 @@ func startTilerComponent(safetyNetInterval: Double, ticks: Int?, displaySettleSe
         if event.name == kAXUIElementDestroyedNotification as String, let windowID = event.windowID {
             service.noteWindowDestroyed(WindowID(rawValue: windowID))
         }
+        // Rattrapage générique d'un resize natif si le hit-test initial au clic a raté
+        // (overlay inconnu, interstice ambigu, bord atypique) pendant que le bouton gauche est tenu.
+        if event.name == kAXWindowResizedNotification as String, let windowID = event.windowID {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard NSEvent.pressedMouseButtons & 1 != 0,
+                          !UserInputActivity.shared.isCapturedPointerHeld,
+                          !WindowDragActivity.shared.isActive(includingReleaseGrace: false),
+                          !dividers.isDragging,
+                          let snapshot = service.cachedGestureSnapshot()
+                    else { return }
+                    _ = nativeResize.recoverFromPointerResize(
+                        windowID: windowID,
+                        snapshot: snapshot,
+                        location: CGEvent(source: nil)?.location
+                    )
+                }
+            }
+        }
         scheduler.request(cause: "ax:\(event.name)", delay: isFrameChange ? .externalChange : .event)
     })
     liveObserver.start()

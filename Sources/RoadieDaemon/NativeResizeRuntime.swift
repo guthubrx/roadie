@@ -64,6 +64,7 @@ public final class NativeResizeRuntime: NSObject {
     }
 
     public var isHoldingLayout: Bool { session != nil }
+    public var trackedWindowID: UInt32? { session?.window.id.rawValue }
     var isConfirmed: Bool { session?.confirmed == true }
 
     public func setCompletion(_ completion: @escaping @MainActor () -> Void) { onFinished = completion }
@@ -72,10 +73,47 @@ public final class NativeResizeRuntime: NSObject {
     @discardableResult
     public func begin(_ gesture: GestureSession, snapshot: DaemonSnapshot) -> Bool {
         cancel(reason: "superseded")
+        return startSession(gesture, snapshot: snapshot, requireBorderHit: true, adoptInInput: false)
+    }
+
+    /// Rattrapage générique en cours de geste : appelé uniquement quand le bouton gauche est
+    /// physiquement enfoncé ET que macOS émet `AXWindowResized` sur une fenêtre tuilée qui n'était
+    /// pas encore suivie (hit-test initial masqué par un overlay inconnu, bord hors bande de 8 pt
+    /// ou ambiguïté dans un interstice entre deux fenêtres). Remplace une session non confirmée
+    /// sur une autre fenêtre, jamais une session déjà confirmée, sans effet de bord en cas de refus.
+    @discardableResult
+    public func recoverFromPointerResize(
+        windowID: UInt32,
+        snapshot: DaemonSnapshot,
+        location: CGPoint? = nil
+    ) -> Bool {
+        if let current = session {
+            if current.confirmed || current.window.id.rawValue == windowID { return false }
+        }
+        guard let entry = snapshot.windows.first(where: { $0.window.id.rawValue == windowID }) else { return false }
+        let candidate = GestureSession(
+            windowID: windowID,
+            startFrame: entry.window.frame.cgRect,
+            startedAt: input.currentGesture?.startedAt ?? Date(),
+            didDrag: true,
+            startLocation: input.currentGesture?.startLocation ?? location
+        )
+        let started = startSession(candidate, snapshot: snapshot, requireBorderHit: false, adoptInInput: true)
+        if started, let scope = entry.scope {
+            events.append(RoadieEvent(type: "native_resize_recovered", scope: scope, details: [
+                "windowID": String(windowID)
+            ]))
+        }
+        return started
+    }
+
+    private func startSession(
+        _ gesture: GestureSession,
+        snapshot: DaemonSnapshot,
+        requireBorderHit: Bool,
+        adoptInInput: Bool
+    ) -> Bool {
         guard let raw = gesture.windowID, let start = gesture.startFrame,
-              let location = gesture.startLocation,
-              start.insetBy(dx: -8, dy: -8).contains(location),
-              !start.insetBy(dx: 8, dy: 8).contains(location),
               snapshot.permissions.accessibilityTrusted,
               let entry = snapshot.windows.first(where: { $0.window.id.rawValue == raw }),
               entry.window.isTileCandidate, entry.window.isOnScreen, entry.pin == nil,
@@ -86,13 +124,31 @@ public final class NativeResizeRuntime: NSObject {
               let tree = service.effectiveStageStore.state().bspTree(for: scope),
               let geometry = service.commandTreeGeometry(for: scope, tree: tree, in: snapshot)
         else { return false }
+        if requireBorderHit {
+            guard let location = gesture.startLocation,
+                  start.insetBy(dx: -8, dy: -8).contains(location),
+                  !start.insetBy(dx: 8, dy: 8).contains(location)
+            else { return false }
+        }
         let members = snapshot.windows.filter { $0.scope == scope && $0.window.isTileCandidate && $0.pin == nil }
         guard members.count > 1, !members.contains(where: { $0.window.furniture?.isNativeFullscreen == true }) else { return false }
         let known = minimums(scope, snapshot)
         guard let prepared = BSPNativeResize(tree: tree, windowID: entry.window.id, in: geometry.container,
             innerGap: geometry.innerGap, tabBarHeight: geometry.tabBarHeight, excluding: geometry.absent, knownMinimums: known, startFrame: start)
         else { return false }
-        let current = Session(gesture: gesture, window: entry.window, scope: scope, tree: tree,
+        let activeGesture: GestureSession
+        if adoptInInput {
+            cancel(reason: "superseded")
+            activeGesture = input.adoptPointerResize(
+                windowID: raw,
+                startFrame: start,
+                startLocation: gesture.startLocation,
+                now: gesture.startedAt
+            )
+        } else {
+            activeGesture = gesture
+        }
+        let current = Session(gesture: activeGesture, window: entry.window, scope: scope, tree: tree,
             config: service.effectiveConfig.tiling, prepared: prepared,
             windows: Dictionary(members.map { ($0.window.id, $0.window) }, uniquingKeysWith: { a, _ in a }),
             permit: InteractiveWritePermit(generations: generations))

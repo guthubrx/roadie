@@ -215,6 +215,104 @@ import RoadieCore
         #expect(ModifierWindowRuntime.target(at: edgePoint, snapshot: snapshot)?.window.id == f.source)
     }
 
+    @Test func genericHighLayerNegativeLayerAndTransparentOverlaysDoNotBlockPointer() throws {
+        let f = try Drag143Fixture(); defer { f.clean() }
+        var snapshot = f.context.snapshot
+        let frame = f.original(f.source)
+        let edgePoint = CGPoint(x: frame.maxX - 1, y: frame.midY)
+        let partialBox = Rect(CGRect(x: edgePoint.x - 100, y: edgePoint.y - 100, width: 300, height: 300))
+
+        // Overlay arbitraire inconnu à couche extrême (>= 1000), transparent (alpha 0) et sous-bureau (layer < 0).
+        let highLayerHUD = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 9001),
+                pid: 4201,
+                appName: "Unknown Recorder",
+                bundleID: "com.unknown.recorder",
+                title: "Border Overlay",
+                frame: partialBox,
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil,
+                cgLayer: 1000,
+                cgAlpha: 1.0
+            ),
+            scope: nil
+        )
+        let invisibleGlass = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 9002),
+                pid: 4202,
+                appName: "Invisible Layer",
+                bundleID: "com.unknown.glass",
+                title: "Glass",
+                frame: partialBox,
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil,
+                cgLayer: 0,
+                cgAlpha: 0.0
+            ),
+            scope: nil
+        )
+        let belowDesktop = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 9003),
+                pid: 4203,
+                appName: "Wallpaper Helper",
+                bundleID: "com.unknown.wallpaper",
+                title: "Backdrop",
+                frame: partialBox,
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil,
+                cgLayer: -10,
+                cgAlpha: 1.0
+            ),
+            scope: nil
+        )
+        snapshot.windows.insert(contentsOf: [highLayerHUD, invisibleGlass, belowDesktop], at: 0)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
+        #expect(FocusFollowsMousePicker.targetWindow(at: edgePoint, in: snapshot)?.window.id == f.source)
+        #expect(ModifierWindowRuntime.target(at: edgePoint, snapshot: snapshot)?.window.id == f.source)
+
+        // Une vraie barre flottante interactive à couche basse (layer 19, opaque, cadre partiel) reste bloquante.
+        let interactiveBar = ScopedWindowSnapshot(
+            window: WindowSnapshot(
+                id: WindowID(rawValue: 9004),
+                pid: 4204,
+                appName: "Floating Controls",
+                bundleID: "com.unknown.controls",
+                title: "Control Bar",
+                frame: Rect(CGRect(x: edgePoint.x - 160, y: edgePoint.y - 20, width: 327, height: 39)),
+                isOnScreen: true,
+                isTileCandidate: false,
+                subrole: nil,
+                role: nil,
+                furniture: nil,
+                cgLayer: 19,
+                cgAlpha: 1.0
+            ),
+            scope: nil
+        )
+        snapshot.windows.insert(interactiveBar, at: 0)
+        #expect(FocusFollowsMousePicker.gestureTargetWindow(at: edgePoint, in: snapshot) == nil)
+
+        // Rétrocompatibilité JSON : un snapshot historique sans cgLayer/cgAlpha décode sur 0 et 1.0.
+        let legacyJSON = """
+        {"id":42,"pid":100,"appName":"Test","bundleID":"com.test","title":"T","frame":{"x":0,"y":0,"width":100,"height":100},"isOnScreen":true,"isTileCandidate":true}
+        """
+        let decoded = try JSONDecoder().decode(WindowSnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.cgLayer == 0)
+        #expect(decoded.cgAlpha == 1.0)
+    }
+
     @Test func lotLDropPreviewMakeContextReusesCachedGestureSnapshotWhenAvailable() throws {
         let f = try Drag143Fixture(); defer { f.clean() }
         // Préchauffer le cache valide via un relevé partagé.

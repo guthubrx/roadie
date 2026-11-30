@@ -350,6 +350,31 @@ public final class UserInputActivity: @unchecked Sendable {
         }
     }
 
+    /// Rattrapage générique d'un resize natif : quand macOS émet `AXWindowResized` sur une fenêtre
+    /// tuilée pendant que le bouton gauche est physiquement enfoncé, rattache la session courante
+    /// (ou en ouvre une) à cette fenêtre avec sa frame pré-resize. O(1).
+    @discardableResult
+    public func adoptPointerResize(
+        windowID: UInt32,
+        startFrame: CGRect,
+        startLocation: CGPoint? = nil,
+        now: Date = Date()
+    ) -> GestureSession {
+        lock.withLock {
+            let startedAt = gesture?.startedAt ?? now
+            let location = gesture?.startLocation ?? startLocation
+            let adopted = GestureSession(
+                windowID: windowID,
+                startFrame: startFrame,
+                startedAt: startedAt,
+                didDrag: true,
+                startLocation: location
+            )
+            gesture = adopted
+            return adopted
+        }
+    }
+
     /// Le writer a enregistré les proportions du geste exact : la passe normale ne le rejoue pas.
     public func completeNativeResize(_ session: GestureSession) {
         lock.withLock {

@@ -333,4 +333,59 @@ private final class Native142Backend: SystemSnapshotProviding, WindowFrameWritin
         #expect(abs((savedFrames[f.source.id]?.width ?? 0) - shrunk.width) <= 1)
     }
 
+    @Test func recoverFromPointerResizeAttachesWhenInitialHitTestMissedAndPersistsTree() async throws {
+        let f = try Native142Fixture(); defer { f.clean() }
+        // Simule un mouseDown dont le hit-test initial a été manqué (overlay inconnu, interstice, etc.).
+        f.input.observeGestures(target: { _ in nil }, onRelease: { [weak runtime = f.runtime] _ in runtime?.end() })
+        f.input.mouseDown(at: CGPoint(x: f.source.frame.cgRect.maxX - 1, y: f.source.frame.cgRect.midY))
+        f.input.mouseDragged()
+        #expect(f.input.currentGesture?.windowID == nil)
+        #expect(!f.runtime.isHoldingLayout)
+
+        // macOS émet AXWindowResized sur la fenêtre tuilée pendant le clic tenu : rattrapage automatique.
+        #expect(f.runtime.recoverFromPointerResize(windowID: f.source.id.rawValue, snapshot: f.snapshot))
+        #expect(f.runtime.isHoldingLayout)
+        #expect(f.runtime.trackedWindowID == f.source.id.rawValue)
+
+        let shrunk = f.frame(wider: -120)
+        f.backend.move(f.source.id, to: shrunk)
+        #expect(await f.waitFor { f.backend.requests.contains { abs($0.1.minX - (shrunk.maxX + 10)) <= 1 } })
+        #expect(f.runtime.isConfirmed)
+
+        f.input.mouseUp(leftButton: true)
+        #expect(await f.waitFor { !f.runtime.isHoldingLayout })
+        let savedFrames = try #require(f.store.state().bspTree(for: f.scope)?.place(in: f.backend.screen.visibleFrame.cgRect, innerGap: 10))
+        #expect(abs((savedFrames[f.source.id]?.width ?? 0) - shrunk.width) <= 1)
+    }
+
+    @Test func recoverFromPointerResizeSwitchesFromUnconfirmedNeighborButNeverHijacksConfirmed() async throws {
+        let f = try Native142Fixture(); defer { f.clean() }
+        let neighbor = try #require(f.snapshot.windows.first { $0.window.id != f.source.id }?.window)
+        // Simule un clic dans l'interstice qui a attaché par erreur le voisin avant tout mouvement.
+        f.input.observeGestures(target: { _ in (neighbor.id.rawValue, neighbor.frame.cgRect) },
+                                onRelease: { [weak runtime = f.runtime] _ in runtime?.end() })
+        f.input.mouseDown(at: CGPoint(x: neighbor.frame.cgRect.minX + 1, y: neighbor.frame.cgRect.midY))
+        f.input.mouseDragged()
+        #expect(f.runtime.begin(try #require(f.input.currentGesture), snapshot: f.snapshot))
+        #expect(f.runtime.trackedWindowID == neighbor.id.rawValue)
+        #expect(!f.runtime.isConfirmed)
+
+        // C'est en réalité f.source qui redimensionne : le rattrapage bascule proprement sur f.source.
+        #expect(f.runtime.recoverFromPointerResize(windowID: f.source.id.rawValue, snapshot: f.snapshot))
+        #expect(f.runtime.trackedWindowID == f.source.id.rawValue)
+
+        let wider = f.frame(wider: 80)
+        f.backend.move(f.source.id, to: wider)
+        #expect(await f.waitFor { f.runtime.isConfirmed })
+
+        // Une fois f.source confirmée, l'AXWindowResized du voisin poussé par Roadie ne peut plus la détourner.
+        #expect(!f.runtime.recoverFromPointerResize(windowID: neighbor.id.rawValue, snapshot: f.snapshot))
+        #expect(f.runtime.trackedWindowID == f.source.id.rawValue)
+
+        f.input.mouseUp(leftButton: true)
+        #expect(await f.waitFor { !f.runtime.isHoldingLayout })
+        let savedFrames = try #require(f.store.state().bspTree(for: f.scope)?.place(in: f.backend.screen.visibleFrame.cgRect, innerGap: 10))
+        #expect(abs((savedFrames[f.source.id]?.width ?? 0) - wider.width) <= 1)
+    }
+
 }

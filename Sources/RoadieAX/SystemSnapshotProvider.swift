@@ -161,6 +161,11 @@ public struct WindowSnapshot: Equatable, Codable, Sendable {
     public var role: String?
     /// Mobilier AX (boutons + flags d'etat). nil si AX absent.
     public var furniture: WindowFurniture?
+    /// Couche CoreGraphics (`kCGWindowLayer`) : `0` pour les fenêtres normales, `< 0` sous le bureau,
+    /// `>= 1000` pour les calques système/partage d'écran (curseur, pastilles, bordures overlay).
+    public var cgLayer: Int
+    /// Opacité CoreGraphics (`kCGWindowAlpha`, `0.0...1.0`).
+    public var cgAlpha: Double
 
     public init(
         id: WindowID,
@@ -173,7 +178,9 @@ public struct WindowSnapshot: Equatable, Codable, Sendable {
         isTileCandidate: Bool,
         subrole: String? = nil,
         role: String? = nil,
-        furniture: WindowFurniture? = nil
+        furniture: WindowFurniture? = nil,
+        cgLayer: Int = 0,
+        cgAlpha: Double = 1.0
     ) {
         self.id = id
         self.pid = pid
@@ -186,10 +193,12 @@ public struct WindowSnapshot: Equatable, Codable, Sendable {
         self.subrole = subrole
         self.role = role
         self.furniture = furniture
+        self.cgLayer = cgLayer
+        self.cgAlpha = cgAlpha
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, pid, appName, bundleID, title, frame, isOnScreen, isTileCandidate, subrole, role, furniture
+        case id, pid, appName, bundleID, title, frame, isOnScreen, isTileCandidate, subrole, role, furniture, cgLayer, cgAlpha
     }
 
     public init(from decoder: Decoder) throws {
@@ -205,6 +214,8 @@ public struct WindowSnapshot: Equatable, Codable, Sendable {
         self.subrole = try c.decodeIfPresent(String.self, forKey: .subrole)
         self.role = try c.decodeIfPresent(String.self, forKey: .role)
         self.furniture = try c.decodeIfPresent(WindowFurniture.self, forKey: .furniture)
+        self.cgLayer = try c.decodeIfPresent(Int.self, forKey: .cgLayer) ?? 0
+        self.cgAlpha = try c.decodeIfPresent(Double.self, forKey: .cgAlpha) ?? 1.0
     }
 }
 
@@ -1198,7 +1209,9 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
                 title: title,
                 frame: Rect(rect),
                 isOnScreen: true,
-                isTileCandidate: tileCandidate
+                isTileCandidate: tileCandidate,
+                cgLayer: layer,
+                cgAlpha: alpha
             )
         }
         let indexes = OSAllocatedUnfairLock(initialState: [AXApplicationWindows]())

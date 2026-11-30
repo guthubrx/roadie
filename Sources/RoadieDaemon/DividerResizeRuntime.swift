@@ -30,6 +30,8 @@ public final class DividerResizeRuntime {
         coordinator = DividerResizeCoordinator(service: service, minimums: minimums)
     }
 
+    public var isDragging: Bool { coordinator.isDragging }
+
     public func start() {
         guard !started else { return }
         started = true
