@@ -23,11 +23,33 @@ struct StagePresentationOrder {
 
     var visibleStageIDs: [StageID] { visibleStages.map(\.id) }
 
+    var availableSlotCount: Int { visibleStageIDs.count + emptyStageIDs.count }
+
+    func visiblePosition(of stageID: StageID) -> Int? {
+        visibleStageIDs.firstIndex(of: stageID).map { $0 + 1 }
+    }
+
     func stageID(at position: Int, allowingEmptySlots: Bool = false) -> StageID? {
         guard position > 0 else { return nil }
         let ordered = visibleStageIDs + (allowingEmptySlots ? emptyStageIDs : [])
         guard ordered.indices.contains(position - 1) else { return nil }
         return ordered[position - 1]
+    }
+
+    /// Choisit l'identifiant d'une nouvelle stage lorsqu'une position `N` dépasse les créneaux
+    /// visibles/vides actuels : préfère `StageID(String(N))` s'il n'existe pas déjà dans
+    /// `scope.stages` (pour ne jamais mélanger dans une stage contenant des membres persistés
+    /// fermés), sinon le prochain identifiant numérique libre. Source unique partagée par
+    /// `rules add-once --stage-position` et `stage assign-position --create`.
+    static func stageIDForMissingPosition(_ position: Int, in scope: PersistentStageScope) -> StageID {
+        let preferred = StageID(rawValue: String(position))
+        if !scope.stages.contains(where: { $0.id == preferred }) {
+            return preferred
+        }
+        let numericIDs = scope.stages.compactMap { Int($0.id.rawValue) }
+        let (next, overflow) = (numericIDs.max() ?? scope.stages.count).addingReportingOverflow(1)
+        guard !overflow else { return StageID(rawValue: "stage-\(UUID().uuidString.prefix(8).lowercased())") }
+        return StageID(rawValue: String(next))
     }
 
     static func isNamed(_ stage: PersistentStage) -> Bool {

@@ -146,7 +146,8 @@ public struct StageCommandService {
         _ position: Int,
         windowID: WindowID? = nil,
         displaySelector: String? = nil,
-        follow: Bool = true
+        follow: Bool = true,
+        createIfMissing: Bool = false
     ) -> StageCommandResult {
         guard position > 0 else {
             return StageCommandResult(message: "stage assign-position: requires a positive position", changed: false, outcome: .failed)
@@ -179,9 +180,18 @@ public struct StageCommandService {
 
         var state = store.state()
         let scope = activeScope(displayID: targetDisplayID, in: &state)
-        guard let stageID = StagePresentationOrder(scope: scope, liveWindowIDs: liveWindowIDs(in: snapshot))
-            .stageID(at: position, allowingEmptySlots: true) else {
-            return StageCommandResult(message: "stage assign-position \(position): not found", changed: false, outcome: .failed)
+        let order = StagePresentationOrder(scope: scope, liveWindowIDs: liveWindowIDs(in: snapshot))
+        let stageID: StageID
+        if let existing = order.stageID(at: position, allowingEmptySlots: true) {
+            stageID = existing
+        } else if createIfMissing {
+            stageID = StagePresentationOrder.stageIDForMissingPosition(position, in: scope)
+        } else {
+            return StageCommandResult(
+                message: "stage assign-position \(position): not found (only \(order.availableSlotCount) available; use --create or --stage \(position))",
+                changed: false,
+                outcome: .failed
+            )
         }
         return assign(
             windowID: target.window.id,
@@ -467,11 +477,15 @@ public struct StageCommandService {
         // Lecture seule : pas de verrou exclusif ni d'écriture (FR-013).
         var state = store.state()
         let scope = activeScope(displayID: display.id, in: &state)
+        let liveIDs = liveWindowIDs(in: snapshot)
+        let order = StagePresentationOrder(scope: scope, liveWindowIDs: liveIDs)
 
-        var lines = ["ACTIVE\tID\tMODE\tWINDOWS\tNAME"]
+        var lines = ["ACTIVE\tID\tMODE\tWINDOWS\tNAME\tPOS\tLIVE"]
         for stage in scope.stages where isSelectableStage(stage) {
             let active = stage.id == scope.activeStageID ? "*" : ""
-            lines.append("\(active)\t\(stage.id.rawValue)\t\(stage.mode.rawValue)\t\(stage.members.count)\t\(stage.name)")
+            let position = order.visiblePosition(of: stage.id).map(String.init) ?? "-"
+            let liveCount = stage.members.filter { liveIDs.contains($0.windowID) }.count
+            lines.append("\(active)\t\(stage.id.rawValue)\t\(stage.mode.rawValue)\t\(stage.members.count)\t\(stage.name)\t\(position)\t\(liveCount)")
         }
         return StageCommandResult(message: lines.joined(separator: "\n"), changed: false, outcome: .noOp)
     }

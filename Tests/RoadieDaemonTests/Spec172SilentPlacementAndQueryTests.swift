@@ -246,10 +246,10 @@ struct Spec172SilentPlacementAndQueryTests {
         let store = StageStore(path: tempPath("spec172-oneshot-maintainer"))
         defer { try? FileManager.default.removeItem(at: store.fileURL) }
 
-        let d1InactiveWin = makeWindow(101, app: "Notes", bundleID: "com.apple.Notes", title: "Slot1", x: 100)
-        let d1ActiveWin = makeWindow(102, app: "Mail", bundleID: "com.apple.mail", title: "Slot2", x: 120)
-        let d2UserWin = makeWindow(201, app: "Terminal", bundleID: "com.apple.Terminal", title: "Editor", x: 1850)
-        let newChrome = makeWindow(303, app: "Google Chrome", bundleID: "com.google.Chrome", title: "Revue E2E - Page", pid: 9090, x: 1900)
+        let d1InactiveWin = makeWindow(172101, app: "Notes", bundleID: "com.apple.Notes", title: "Slot1", x: 100)
+        let d1ActiveWin = makeWindow(172102, app: "Mail", bundleID: "com.apple.mail", title: "Slot2", x: 120)
+        let d2UserWin = makeWindow(172201, app: "Terminal", bundleID: "com.apple.Terminal", title: "Editor", x: 1850)
+        let newChrome = makeWindow(172303, app: "Google Chrome", bundleID: "com.google.Chrome", title: "Revue E2E - Page", pid: 9090, x: 1900)
 
         let scope1 = PersistentStageScope(
             displayID: display1.id,
@@ -729,5 +729,152 @@ struct Spec172SilentPlacementAndQueryTests {
             "--no-follow"
         ])
         #expect(invalid.exitCode == 64)
+    }
+
+    @Test
+    @MainActor
+    func stageAssignPositionCreateFlagCreatesDedicatedStageWhileDefaultStaysStrictWithHint() throws {
+        let store = StageStore(path: tempPath("spec172-stage-assign-position-create"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", x: 100)
+        let targetWin = makeWindow(202, app: "Google Chrome", bundleID: "com.google.Chrome", title: "Parix", x: 140)
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame),
+                    PersistentStageMember(windowID: targetWin.id, bundleID: targetWin.bundleID, title: targetWin.title, frame: targetWin.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let provider = PowerUserProvider(displays: [display1], windows: [workWin, targetWin])
+        provider.focusedID = workWin.id
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let router = CLICommandRouter(makeService: { _ in snapshots })
+
+        // Sans --create : reste strict (`not found`) et indique exactement pourquoi + comment créer.
+        let strictResp = router.run(["stage", "assign-position", "4", "--window", "202", "--no-follow"])
+        #expect(strictResp.exitCode != 0)
+        #expect(strictResp.stdout.contains("not found") || strictResp.stderr.contains("not found"))
+        #expect(strictResp.stdout.contains("--create") || strictResp.stderr.contains("--create"))
+
+        // Avec --create : crée la stage 4 et place silencieusement sans toucher Work (8).
+        let createResp = router.run(["stage", "assign-position", "4", "--window", "202", "--no-follow", "--create"])
+        #expect(createResp.exitCode == 0)
+        let postScope = try #require(store.state().scopes.first { $0.displayID == display1.id })
+        #expect(postScope.stages.first { $0.id == StageID(rawValue: "4") }?.members.contains { $0.windowID == targetWin.id } == true)
+        #expect(postScope.activeStageID == StageID(rawValue: "8"))
+    }
+
+    @Test
+    func stageListIncludesRailPositionAndLiveWindowCountWithoutBreakingPrefixColumns() throws {
+        let store = StageStore(path: tempPath("spec172-stage-list-pos-live"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", x: 100)
+        let deadWin = makeWindow(199, app: "OldApp", bundleID: "com.old.app", title: "Closed", x: 100)
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "3"), name: "Stage 3", members: [
+                    PersistentStageMember(windowID: deadWin.id, bundleID: deadWin.bundleID, title: deadWin.title, frame: deadWin.frame)
+                ]),
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let provider = PowerUserProvider(displays: [display1], windows: [workWin])
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let output = StageCommandService(service: snapshots, store: store).list().message
+        let lines = output.split(separator: "\n").map(String.init)
+        #expect(lines.first == "ACTIVE\tID\tMODE\tWINDOWS\tNAME\tPOS\tLIVE")
+        // Stage 3 a 1 membre persisté fermé mais 0 vivant et aucune position sur le rail (`-`).
+        #expect(lines.contains { $0 == "\t3\tbsp\t1\tStage 3\t-\t0" || $0 == "\t3\tspatialBsp\t1\tStage 3\t-\t0" })
+        // Work a 1 fenêtre vivante et position rail 1.
+        #expect(lines.contains { $0 == "*\t8\tbsp\t1\tWork\t1\t1" || $0 == "*\t8\tspatialBsp\t1\tWork\t1\t1" })
+    }
+
+    @Test
+    func inactiveOnlyPIDSecondaryPopupIsHiddenWhilePiPExcludedAndActivePIDPopupsStayVisible() throws {
+        let store = StageStore(path: tempPath("spec172-hide-inactive-pid-popups"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", pid: 5001, x: 100)
+        // Chrome Playwright (PID 7001) entièrement parqué sur stage inactive 4.
+        let pwChromeMain = makeWindow(201, app: "Google Chrome", bundleID: "com.google.Chrome", title: "Parix", pid: 7001, x: 140)
+        let pwTranslatePopup = WindowSnapshot(
+            id: WindowID(rawValue: 202),
+            pid: 7001,
+            appName: "Google Chrome",
+            bundleID: "com.google.Chrome",
+            title: "Translate this page?",
+            frame: Rect(x: 300, y: 120, width: 320, height: 140),
+            isOnScreen: true,
+            isTileCandidate: false,
+            subrole: "AXDialog",
+            role: "AXWindow"
+        )
+        // Firefox (PID 7002) sur stage inactive 4, mais son PiP doit rester visible !
+        let ffMain = makeWindow(203, app: "Firefox", bundleID: "org.mozilla.firefox", title: "Video", pid: 7002, x: 160)
+        let ffPiP = WindowSnapshot(
+            id: WindowID(rawValue: 204),
+            pid: 7002,
+            appName: "Firefox",
+            bundleID: "org.mozilla.firefox",
+            title: "Picture-in-Picture",
+            frame: Rect(x: 900, y: 600, width: 420, height: 240),
+            isOnScreen: true,
+            isTileCandidate: false,
+            subrole: "AXStandardWindow",
+            role: "AXWindow"
+        )
+        // Popup appartenant au PID actif (5001, sur Work) -> ne doit jamais être masqué !
+        let activePopup = WindowSnapshot(
+            id: WindowID(rawValue: 205),
+            pid: 5001,
+            appName: "T3 Code",
+            bundleID: "com.t3tools.t3code",
+            title: "Quick Popup",
+            frame: Rect(x: 400, y: 200, width: 280, height: 120),
+            isOnScreen: true,
+            isTileCandidate: false,
+            subrole: "AXDialog",
+            role: "AXWindow"
+        )
+
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame)
+                ]),
+                PersistentStage(id: StageID(rawValue: "4"), name: "Stage 4", members: [
+                    PersistentStageMember(windowID: pwChromeMain.id, bundleID: pwChromeMain.bundleID, title: pwChromeMain.title, frame: pwChromeMain.frame),
+                    PersistentStageMember(windowID: ffMain.id, bundleID: ffMain.bundleID, title: ffMain.title, frame: ffMain.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let provider = PowerUserProvider(
+            displays: [display1],
+            windows: [workWin, pwChromeMain, pwTranslatePopup, ffMain, ffPiP, activePopup]
+        )
+        provider.focusedID = workWin.id
+        let writer = PowerUserWriter(provider: provider)
+        let snapshots = SnapshotService(provider: provider, frameWriter: writer, config: RoadieConfig(), stageStore: store)
+        let maintainer = LayoutMaintainer(service: snapshots, events: EventLog(), ruleEngine: nil, store: store)
+
+        _ = maintainer.tick(cause: "ax:created")
+
+        // Le popup Translate du PID 7001 (100 % sur stage inactive 4) a été masqué hors écran.
+        let hiddenTranslate = try #require(provider.windows().first { $0.id == pwTranslatePopup.id })
+        #expect(HiddenWindowPlacement.isHidden(hiddenTranslate.frame.cgRect, in: [display1]))
+
+        // Le Picture-in-Picture Firefox et le popup du PID actif 5001 restent intacts à l'écran.
+        let stillVisiblePiP = try #require(provider.windows().first { $0.id == ffPiP.id })
+        #expect(!HiddenWindowPlacement.isHidden(stillVisiblePiP.frame.cgRect, in: [display1]))
+        let stillVisibleActivePopup = try #require(provider.windows().first { $0.id == activePopup.id })
+        #expect(!HiddenWindowPlacement.isHidden(stillVisibleActivePopup.frame.cgRect, in: [display1]))
     }
 }

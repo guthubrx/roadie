@@ -2587,21 +2587,99 @@ public final class LayoutMaintainer {
         ).integral
     }
 
-    /// Masquage des fenêtres des stages inactives (hors épinglage visible et plein écran). O(n).
+    /// Bundles système macOS dont les fenêtres secondaires ne doivent jamais être masquées
+    /// au titre d'un processus entièrement parqué sur une stage inactive.
+    private static let inactivePopupHideExemptBundles: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.WindowManager",
+        "com.apple.Spotlight",
+        "com.apple.loginwindow",
+        "com.roadie.roadied"
+    ]
+
+    /// Masquage des fenêtres des stages inactives (hors épinglage visible et plein écran), ainsi que
+    /// des popups/bulles secondaires (`scope == nil`, non tuilables, ex. « Translate this page? » de
+    /// Chrome Playwright) appartenant exclusivement à un PID dont 100 % des fenêtres gérées sont sur
+    /// une stage inactive. Préserve toujours le focus actif, le PiP, les scratchpads, les fenêtres
+    /// flottantes/exclues par règle et les processus système macOS. O(n).
     private func hideInactiveStageCommands(in snapshot: DaemonSnapshot) -> [ApplyCommand] {
         let fullscreenWindowIDs = Set(tickFullscreen.map(\.entry.window.id))
-        return snapshot.windows.compactMap { entry -> ApplyCommand? in
+        let selfPID = getpid()
+        var commands: [ApplyCommand] = []
+        var activeOrExemptPIDs: Set<Int32> = [selfPID]
+        var inactivePIDDisplays: [Int32: DisplaySnapshot] = [:]
+
+        for entry in snapshot.windows {
+            let pid = entry.window.pid
+            if pid <= 0 { continue }
+            if Self.inactivePopupHideExemptBundles.contains(entry.window.bundleID) {
+                activeOrExemptPIDs.insert(pid)
+            }
+            if entry.window.id == snapshot.focusedWindowID || fullscreenWindowIDs.contains(entry.window.id) {
+                activeOrExemptPIDs.insert(pid)
+            }
             guard let scope = entry.scope,
-                  let activeScope = snapshot.state.activeScope(on: scope.displayID),
-                  scope != activeScope,
-                  let display = snapshot.displays.first(where: { $0.id == scope.displayID }),
-                  !HiddenWindowPlacement.isPreferred(entry.window.frame.cgRect, among: snapshot.displays),
-                  !fullscreenWindowIDs.contains(entry.window.id),
-                  entry.pin?.visibility(in: activeScope).shouldBeVisible != true
-            else { return nil }
+                  let activeScope = snapshot.state.activeScope(on: scope.displayID)
+            else { continue }
+            if scope == activeScope || entry.pin?.visibility(in: activeScope).shouldBeVisible == true {
+                activeOrExemptPIDs.insert(pid)
+                continue
+            }
+            guard let display = snapshot.displays.first(where: { $0.id == scope.displayID }) else { continue }
+            if entry.window.isTileCandidate {
+                inactivePIDDisplays[pid] = display
+            }
+            guard !HiddenWindowPlacement.isPreferred(entry.window.frame.cgRect, among: snapshot.displays),
+                  !fullscreenWindowIDs.contains(entry.window.id)
+            else { continue }
             let frame = HiddenWindowPlacement.frame(for: entry.window.frame.cgRect, on: display, among: snapshot.displays)
-            return ApplyCommand(window: entry.window, frame: Rect(frame), preservesSize: true)
+            commands.append(ApplyCommand(window: entry.window, frame: Rect(frame), preservesSize: true))
         }
+
+        let strictInactivePIDs = inactivePIDDisplays.filter { !activeOrExemptPIDs.contains($0.key) }
+        guard !strictInactivePIDs.isEmpty else { return commands }
+
+        let config = service.effectiveConfig
+        let floatingBundles = Set(config.exclusions.floatingBundles)
+        let protectedScratchpads = config.tiling.scratchpadEnabled ? ScratchpadStore.protectedWindows() : [:]
+        let ruleEngine = currentRuleEngine()
+        let validRuleEngine = (ruleEngine?.validationErrors.isEmpty == true) ? ruleEngine : nil
+
+        for entry in snapshot.windows where entry.scope == nil {
+            guard entry.window.isOnScreen,
+                  !entry.window.isTileCandidate,
+                  entry.window.id != snapshot.focusedWindowID,
+                  let display = strictInactivePIDs[entry.window.pid],
+                  entry.window.cgLayer >= 0,
+                  entry.window.cgLayer < 1000,
+                  entry.window.role != nil,
+                  !entry.window.isPointerPassthrough(in: snapshot.displays),
+                  !floatingBundles.contains(entry.window.bundleID),
+                  !SnapshotService.isPictureInPictureWindow(entry.window),
+                  protectedScratchpads[entry.window.id] != entry.window.bundleID,
+                  entry.pin == nil,
+                  !HiddenWindowPlacement.isPreferred(entry.window.frame.cgRect, among: snapshot.displays)
+            else { continue }
+
+            if let validRuleEngine {
+                let context = WindowRuleMatchContext(
+                    role: entry.window.role,
+                    subrole: entry.window.subrole,
+                    isFloating: false
+                )
+                let evaluated = validRuleEngine.evaluate(window: entry.window, context: context)
+                if evaluated.excluded || evaluated.floating == true || evaluated.scratchpad != nil {
+                    continue
+                }
+            }
+            let frame = HiddenWindowPlacement.frame(for: entry.window.frame.cgRect, on: display, among: snapshot.displays)
+            commands.append(ApplyCommand(window: entry.window, frame: Rect(frame), preservesSize: true))
+        }
+        return commands
     }
 
     /// Masquage des voisines d'une fenêtre en plein écran dans son scope actif. La fenêtre qui a le
@@ -2893,7 +2971,7 @@ public final class LayoutMaintainer {
                 if let resolved = order.stageID(at: position, allowingEmptySlots: true) {
                     stageID = resolved
                 } else {
-                    stageID = Self.stageIDForMissingPosition(position, in: previewScope)
+                    stageID = StagePresentationOrder.stageIDForMissingPosition(position, in: previewScope)
                     createdMissingStageName = "Stage \(stageID.rawValue)"
                 }
             } else if let resolved = resolveStage(rule.stage, scope: &previewScope) {
@@ -2988,21 +3066,6 @@ public final class LayoutMaintainer {
             )
             return .placed(RulePlacement(window: entry.window, follow: rule.follow, restorePreviousFocusWindowID: restoreID))
         }
-    }
-
-    /// Choisit l'identifiant d'une nouvelle stage lorsqu'une règle `--stage-position N` vise
-    /// une position au-delà des stages visibles/vides actuelles : préfère `StageID(String(N))`
-    /// s'il n'existe pas déjà dans `scope.stages` (pour ne jamais mélanger avec une stage qui
-    /// contient des membres persistés fermés), sinon le prochain identifiant numérique libre.
-    private static func stageIDForMissingPosition(_ position: Int, in scope: PersistentStageScope) -> StageID {
-        let preferred = StageID(rawValue: String(position))
-        if !scope.stages.contains(where: { $0.id == preferred }) {
-            return preferred
-        }
-        let numericIDs = scope.stages.compactMap { Int($0.id.rawValue) }
-        let (next, overflow) = (numericIDs.max() ?? scope.stages.count).addingReportingOverflow(1)
-        guard !overflow else { return StageID(rawValue: "stage-\(UUID().uuidString.prefix(8).lowercased())") }
-        return StageID(rawValue: String(next))
     }
 
     /// Protège la stage active et l'écran de travail lors d'un placement silencieux (`follow == false`),

@@ -2025,7 +2025,8 @@ public final class CLICommandRouter {
                     position,
                     windowID: options.windowID,
                     displaySelector: options.displaySelector,
-                    follow: options.follow
+                    follow: options.follow,
+                    createIfMissing: options.createIfMissing
                 )
             } else if let stageID = options.stageID {
                 result = commandService.assign(
@@ -2049,7 +2050,8 @@ public final class CLICommandRouter {
                 position,
                 windowID: options.windowID,
                 displaySelector: options.displaySelector,
-                follow: options.follow
+                follow: options.follow,
+                createIfMissing: options.createIfMissing
             )
             return finish(result)
         case "assign-empty":
@@ -2822,6 +2824,7 @@ public final class CLICommandRouter {
         var windowID: WindowID?
         var displaySelector: String?
         var follow: Bool
+        var createIfMissing: Bool = false
     }
 
     private func parseStageAssignOptions(_ args: [String], positionalIsPosition: Bool) throws -> StageAssignOptions {
@@ -2830,6 +2833,7 @@ public final class CLICommandRouter {
         var windowID: WindowID?
         var displaySelector: String?
         var followFlag: Bool?
+        var createIfMissing = false
         var index = 0
         let verbName = positionalIsPosition ? "stage assign-position" : "stage assign"
         while index < args.count {
@@ -2856,6 +2860,9 @@ public final class CLICommandRouter {
                 }
                 stagePosition = pos
                 index += 2
+            case "--create":
+                createIfMissing = true
+                index += 1
             case "--follow":
                 if followFlag == false {
                     err("roadie: \(verbName) accepts only one of --follow or --no-follow")
@@ -2896,7 +2903,8 @@ public final class CLICommandRouter {
             stagePosition: stagePosition,
             windowID: windowID,
             displaySelector: displaySelector,
-            follow: followFlag ?? true
+            follow: followFlag ?? true,
+            createIfMissing: createIfMissing
         )
     }
 
