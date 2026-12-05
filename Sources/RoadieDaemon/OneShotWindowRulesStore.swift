@@ -11,6 +11,7 @@ public struct OneShotWindowRule: Codable, Equatable, Sendable {
     public let app: String?
     public let bundleID: String?
     public let titlePrefix: String?
+    public let commandRegex: String?
     public let pid: Int32?
     public let display: String?
     public let desktop: String?
@@ -29,6 +30,7 @@ public struct OneShotWindowRule: Codable, Equatable, Sendable {
         app: String? = nil,
         bundleID: String? = nil,
         titlePrefix: String? = nil,
+        commandRegex: String? = nil,
         pid: Int32? = nil,
         display: String? = nil,
         desktop: String? = nil,
@@ -44,6 +46,7 @@ public struct OneShotWindowRule: Codable, Equatable, Sendable {
         self.app = Self.cleaned(app)
         self.bundleID = Self.cleaned(bundleID)
         self.titlePrefix = Self.cleaned(titlePrefix)
+        self.commandRegex = Self.cleaned(commandRegex)
         self.pid = pid.flatMap { $0 > 0 ? $0 : nil }
         self.display = Self.cleaned(display)
         self.desktop = Self.cleaned(desktop)
@@ -65,18 +68,26 @@ public struct OneShotWindowRule: Codable, Equatable, Sendable {
     }
 
     /// Au moins un critère de correspondance et une destination doivent être présents.
+    /// Si `commandRegex` est fourni, l'expression régulière doit être syntaxiquement valide.
     public var isValid: Bool {
-        let hasMatcher = app != nil || bundleID != nil || titlePrefix != nil || pid != nil
+        let hasMatcher = app != nil || bundleID != nil || titlePrefix != nil || commandRegex != nil || pid != nil
         let hasDestination = display != nil || desktop != nil || stage != nil || stagePosition != nil
-        return hasMatcher && hasDestination
+        guard hasMatcher && hasDestination else { return false }
+        if let commandRegex {
+            return (try? NSRegularExpression(pattern: commandRegex)) != nil
+        }
+        return true
     }
 
     public func isExpired(at now: Date) -> Bool {
         expiresAt <= now
     }
 
-    /// Vérifie si `window` correspond à tous les filtres actifs de la règle. O(1).
-    public func matches(_ window: WindowSnapshot) -> Bool {
+    /// Vérifie si `window` correspond à tous les filtres actifs de la règle. O(1) hors cache regex/argv.
+    public func matches(
+        _ window: WindowSnapshot,
+        commandLineResolver: (pid_t) -> String = LiveSystemSnapshotProvider.resolveProcessCommandLine(pid:)
+    ) -> Bool {
         guard isValid else { return false }
         if let pid, window.pid != pid {
             return false
@@ -101,6 +112,12 @@ public struct OneShotWindowRule: Codable, Equatable, Sendable {
             let normalizedTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let normalizedPrefix = titlePrefix.lowercased()
             if !normalizedTitle.hasPrefix(normalizedPrefix) {
+                return false
+            }
+        }
+        if let commandRegex {
+            let commandLine = commandLineResolver(window.pid)
+            if !WindowRuleMatcher.matchesRegex(commandRegex, candidate: commandLine) {
                 return false
             }
         }
@@ -151,13 +168,25 @@ public final class OneShotWindowRulesStore: @unchecked Sendable {
         }
     }
 
+    /// Retourne toutes les règles ponctuelles actives qui matchent `window` dans l'ordre FIFO,
+    /// sans encore les consommer : si la première est différée (ex. écran débranché), l'appelant
+    /// peut évaluer les suivantes sans blocage en tête de file.
+    public func matchingRules(
+        for window: WindowSnapshot,
+        now: Date = Date(),
+        commandLineResolver: (pid_t) -> String = LiveSystemSnapshotProvider.resolveProcessCommandLine(pid:)
+    ) -> [OneShotWindowRule] {
+        let active = state.withLock { rules -> [OneShotWindowRule] in
+            rules.removeAll { $0.isExpired(at: now) }
+            return rules
+        }
+        return active.filter { $0.matches(window, commandLineResolver: commandLineResolver) }
+    }
+
     /// Cherche la première règle ponctuelle active qui matche `window` sans encore la consommer
     /// (permet de différer si l'écran cible est momentanément indisponible).
     public func peekMatch(for window: WindowSnapshot, now: Date = Date()) -> OneShotWindowRule? {
-        state.withLock { rules in
-            rules.removeAll { $0.isExpired(at: now) }
-            return rules.first { $0.matches(window) }
-        }
+        matchingRules(for: window, now: now).first
     }
 
     /// Consomme atomiquement la règle `id` après application réussie.

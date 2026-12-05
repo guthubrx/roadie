@@ -2258,7 +2258,8 @@ public final class CLICommandRouter {
                 display: options.display,
                 desktop: options.desktop,
                 stage: options.stage,
-                isFloating: options.isFloating
+                isFloating: options.isFloating,
+                commandLine: options.commandLine
             )
             do {
                 let explanation = try service.explain(window: window, context: context)
@@ -2291,6 +2292,7 @@ public final class CLICommandRouter {
                 app: options.app,
                 bundleID: options.bundleID,
                 titlePrefix: options.titlePrefix,
+                commandRegex: options.commandRegex,
                 pid: options.pid,
                 display: options.display,
                 desktop: options.desktop,
@@ -2302,7 +2304,7 @@ public final class CLICommandRouter {
                 ttlSeconds: options.ttl ?? 30
             )
             guard rule.isValid else {
-                err("roadie: rules add-once requires at least one matcher (--app, --bundle-id, --title-prefix, --pid) and one destination (--display, --desktop, --stage, --stage-position)")
+                err("roadie: rules add-once requires a valid matcher (--app, --bundle-id, --title-prefix, --command-regex, --pid) and one destination (--display, --desktop, --stage, --stage-position)")
                 return 64
             }
             _ = oneShotRules.add(rule)
@@ -2905,6 +2907,8 @@ public final class CLICommandRouter {
         var bundleID: String?
         var title: String?
         var titlePrefix: String?
+        var commandRegex: String?
+        var commandLine: String?
         var pid: Int32?
         var role: String?
         var subrole: String?
@@ -2940,6 +2944,12 @@ public final class CLICommandRouter {
                 index += 2
             case "--title-prefix":
                 options.titlePrefix = try requiredRulesOption(args, index: index, name: "--title-prefix")
+                index += 2
+            case "--command-regex":
+                options.commandRegex = try requiredRulesOption(args, index: index, name: "--command-regex")
+                index += 2
+            case "--command-line":
+                options.commandLine = try requiredRulesOption(args, index: index, name: "--command-line")
                 index += 2
             case "--pid":
                 let raw = try requiredRulesOption(args, index: index, name: "--pid")

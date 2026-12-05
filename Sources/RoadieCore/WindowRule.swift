@@ -49,6 +49,7 @@ public struct RuleMatch: Equatable, Codable, Sendable {
     public var appRegex: String?
     public var title: String?
     public var titleRegex: String?
+    public var commandRegex: String?
     public var role: String?
     public var subrole: String?
     public var display: String?
@@ -61,6 +62,7 @@ public struct RuleMatch: Equatable, Codable, Sendable {
         appRegex: String? = nil,
         title: String? = nil,
         titleRegex: String? = nil,
+        commandRegex: String? = nil,
         role: String? = nil,
         subrole: String? = nil,
         display: String? = nil,
@@ -72,6 +74,7 @@ public struct RuleMatch: Equatable, Codable, Sendable {
         self.appRegex = appRegex
         self.title = title
         self.titleRegex = titleRegex
+        self.commandRegex = commandRegex
         self.role = role
         self.subrole = subrole
         self.display = display
@@ -85,6 +88,7 @@ public struct RuleMatch: Equatable, Codable, Sendable {
         case appRegex = "app_regex"
         case title
         case titleRegex = "title_regex"
+        case commandRegex = "command_regex"
         case role
         case subrole
         case display

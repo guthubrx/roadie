@@ -1087,6 +1087,103 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
     // O(n + Σm) : n fenetres CG, une enumeration kAXWindows (m elements) par application.
     private static let bundleIDByAppURLCache = OSAllocatedUnfairLock<[URL: String]>(initialState: [:])
 
+    private struct ProcessCommandLineCacheKey: Hashable, Sendable {
+        let pid: pid_t
+        let startSec: UInt64
+        let startUsec: UInt64
+    }
+
+    private static let processCommandLineCache = OSAllocatedUnfairLock<[ProcessCommandLineCacheKey: String]>(initialState: [:])
+
+    /// Lit la ligne de commande `argv[0..<argc]` d'un processus macOS via `KERN_PROCARGS2`, sans
+    /// jamais lire ni exposer les variables d'environnement (`envp`). Cache borné indexé par
+    /// `(pid, startTime)` pour immuniser contre le recyclage de PID. O(1) en cache.
+    public static func resolveProcessCommandLine(pid: pid_t) -> String {
+        guard pid > 0 else { return "" }
+        let cacheKey = processStartKey(pid: pid)
+        if let key = cacheKey, let cached = processCommandLineCache.withLock({ $0[key] }) {
+            return cached
+        }
+        var argMax: Int32 = 0
+        var argMaxSize = MemoryLayout<Int32>.size
+        var argMaxMIB: [Int32] = [CTL_KERN, KERN_ARGMAX]
+        let maxBytes: Int
+        if sysctl(&argMaxMIB, 2, &argMax, &argMaxSize, nil, 0) == 0, argMax > 0 {
+            maxBytes = min(Int(argMax), 1_048_576)
+        } else {
+            maxBytes = 262_144
+        }
+        var buffer = [UInt8](repeating: 0, count: maxBytes)
+        var size = buffer.count
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let ok = buffer.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return false }
+            return sysctl(&mib, 3, base, &size, nil, 0) == 0 && size > MemoryLayout<Int32>.size
+        }
+        let resolved: String
+        if ok {
+            resolved = parseProcArgs2(Data(buffer.prefix(size)))
+        } else {
+            resolved = ""
+        }
+        if let key = cacheKey {
+            processCommandLineCache.withLock { cache in
+                if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+                cache[key] = resolved
+            }
+        }
+        return resolved
+    }
+
+    /// Extrait `argv[0..<argc]` d'un tampon brut `KERN_PROCARGS2` (`argc`, `exec_path`, zéros
+    /// d'alignement, `argc` chaînes NUL-terminées) en s'arrêtant strictement avant `envp`.
+    public static func parseProcArgs2(_ data: Data) -> String {
+        let intSize = MemoryLayout<Int32>.size
+        guard data.count > intSize else { return "" }
+        let argc = data.withUnsafeBytes { raw -> Int32 in
+            raw.loadUnaligned(as: Int32.self)
+        }
+        guard argc > 0, argc <= 4096 else { return "" }
+        let bytes = [UInt8](data)
+        var index = intSize
+        // Sauter exec_path jusqu'au premier NUL.
+        while index < bytes.count && bytes[index] != 0 {
+            index += 1
+        }
+        // Sauter les NUL d'alignement entre exec_path et argv[0].
+        while index < bytes.count && bytes[index] == 0 {
+            index += 1
+        }
+        var args: [String] = []
+        args.reserveCapacity(Int(argc))
+        for _ in 0..<Int(argc) {
+            guard index < bytes.count else { break }
+            let start = index
+            while index < bytes.count && bytes[index] != 0 {
+                index += 1
+            }
+            if let arg = String(bytes: bytes[start..<index], encoding: .utf8) {
+                args.append(arg)
+            } else {
+                args.append(String(decoding: bytes[start..<index], as: UTF8.self))
+            }
+            if index < bytes.count { index += 1 }
+        }
+        return args.joined(separator: " ")
+    }
+
+    private static func processStartKey(pid: pid_t) -> ProcessCommandLineCacheKey? {
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let written = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
+        guard written == expected else { return nil }
+        return ProcessCommandLineCacheKey(
+            pid: pid,
+            startSec: info.pbi_start_tvsec,
+            startUsec: info.pbi_start_tvusec
+        )
+    }
+
     /// Résout l'identifiant de bundle d'un PID, avec repli sur `bundleURL`, `executableURL` et
     /// `proc_pidpath` → `.app/Contents/Info.plist` pour les binaires lancés directement (ex.
     /// Chrome/Chromium via Playwright `posix_spawn`) quand LaunchServices ne fournit pas encore

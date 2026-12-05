@@ -2806,24 +2806,33 @@ public final class LayoutMaintainer {
         pruneRuleEventKeys(keeping: liveWindowIDs)
         for entry in snapshot.windows where entry.window.isOnScreen {
             // Priorité aux règles ponctuelles en mémoire (`roadie rules add-once`) sur les nouvelles fenêtres.
+            // Parcourt toutes les règles qui matchent en FIFO afin qu'une règle différée (ex. écran
+            // débranché) ne bloque jamais les règles valides situées derrière elle.
             if entry.window.isTileCandidate,
-               !observedRulePlacementWindowIDs.contains(entry.window.id),
-               let oneShot = oneShotRules.peekMatch(for: entry.window, now: tickNow) {
-                switch applyOneShotRulePlacement(
-                    oneShot,
-                    entry: entry,
-                    snapshot: snapshot,
-                    liveWindowIDs: liveWindowIDs,
-                    at: tickNow
-                ) {
-                case .placed(let placement):
-                    placements.append(placement)
-                    observedRulePlacementWindowIDs.insert(entry.window.id)
-                    continue
-                case .deferred:
-                    continue
-                case .settled:
-                    observedRulePlacementWindowIDs.insert(entry.window.id)
+               !observedRulePlacementWindowIDs.contains(entry.window.id) {
+                let matchingOneShots = oneShotRules.matchingRules(for: entry.window, now: tickNow)
+                if !matchingOneShots.isEmpty {
+                    var handledByOneShot = false
+                    for oneShot in matchingOneShots {
+                        switch applyOneShotRulePlacement(
+                            oneShot,
+                            entry: entry,
+                            snapshot: snapshot,
+                            liveWindowIDs: liveWindowIDs,
+                            at: tickNow
+                        ) {
+                        case .placed(let placement):
+                            placements.append(placement)
+                            observedRulePlacementWindowIDs.insert(entry.window.id)
+                            handledByOneShot = true
+                        case .settled:
+                            observedRulePlacementWindowIDs.insert(entry.window.id)
+                            handledByOneShot = true
+                        case .deferred:
+                            continue
+                        }
+                        if handledByOneShot { break }
+                    }
                     continue
                 }
             }
@@ -2876,15 +2885,18 @@ public final class LayoutMaintainer {
             else {
                 return .deferred
             }
-            var scope = working.scope(displayID: display.id, desktopID: desktopID)
+            var previewScope = working.scope(displayID: display.id, desktopID: desktopID)
             let stageID: StageID
+            var createdMissingStageName: String?
             if let position = rule.stagePosition {
-                let order = StagePresentationOrder(scope: scope, liveWindowIDs: liveWindowIDs)
-                guard let resolved = order.stageID(at: position, allowingEmptySlots: true) else {
-                    return .deferred
+                let order = StagePresentationOrder(scope: previewScope, liveWindowIDs: liveWindowIDs)
+                if let resolved = order.stageID(at: position, allowingEmptySlots: true) {
+                    stageID = resolved
+                } else {
+                    stageID = Self.stageIDForMissingPosition(position, in: previewScope)
+                    createdMissingStageName = "Stage \(stageID.rawValue)"
                 }
-                stageID = resolved
-            } else if let resolved = resolveStage(rule.stage, scope: &scope) {
+            } else if let resolved = resolveStage(rule.stage, scope: &previewScope) {
                 stageID = resolved
             } else {
                 return .deferred
@@ -2901,7 +2913,11 @@ public final class LayoutMaintainer {
                 working.scopes[scopeIndex].remove(windowID: entry.window.id)
             }
             var targetScope = working.scope(displayID: display.id, desktopID: desktopID)
-            targetScope.ensureStage(stageID)
+            if let createdMissingStageName, !targetScope.stages.contains(where: { $0.id == stageID }) {
+                _ = targetScope.createStage(stageID, name: createdMissingStageName)
+            } else {
+                targetScope.ensureStage(stageID)
+            }
             if rule.follow {
                 targetScope.activeStageID = stageID
                 working.switchDesktop(displayID: display.id, to: desktopID)
@@ -2912,50 +2928,25 @@ public final class LayoutMaintainer {
             working.updatePinHomeScope(windowID: entry.window.id, to: destinationScope)
             working.suppressRulePlacement(window: entry.window)
 
-            var restoreTarget: (windowID: WindowID, displayID: DisplayID)?
+            let restoreWindowID: WindowID?
             if !rule.follow {
-                restoreTarget = previousActiveWindow(
-                    excluding: entry.window.id,
-                    rule: rule,
+                restoreWindowID = preserveFocusForSilentPlacement(
+                    placedWindowID: entry.window.id,
+                    destinationDisplayID: display.id,
+                    destinationDesktopID: desktopID,
+                    destinationStageID: stageID,
+                    targetScope: targetScope,
                     sourceDisplayID: entry.scope?.displayID,
-                    state: working,
+                    oneShotRule: rule,
+                    state: &working,
                     snapshot: snapshot
                 )
-                if let restoreDisplayID = restoreTarget?.displayID
-                    ?? rule.returnDisplayID.map(DisplayID.init(rawValue:))
-                    ?? lastObservedActiveDisplayID {
-                    working.activeDisplayID = restoreDisplayID
-                }
-                if targetScope.activeStageID != stageID {
-                    working.protectCommandFocus(
-                        displayID: display.id,
-                        desktopID: desktopID,
-                        stageID: targetScope.activeStageID,
-                        windowID: targetScope.stages.first(where: { $0.id == targetScope.activeStageID })?.focusedWindowID,
-                        staleFocusedWindowID: entry.window.id,
-                        duration: 3.0
-                    )
-                }
-                let protectedReturnDisplayID = restoreTarget?.displayID ?? entry.scope?.displayID
-                if let protectedReturnDisplayID, protectedReturnDisplayID != display.id {
-                    let returnActiveScope = working.scope(
-                        displayID: protectedReturnDisplayID,
-                        desktopID: working.currentDesktopID(for: protectedReturnDisplayID)
-                    )
-                    working.protectCommandFocus(
-                        displayID: protectedReturnDisplayID,
-                        desktopID: returnActiveScope.desktopID,
-                        stageID: returnActiveScope.activeStageID,
-                        windowID: restoreTarget?.windowID
-                            ?? returnActiveScope.stages.first(where: { $0.id == returnActiveScope.activeStageID })?.focusedWindowID,
-                        staleFocusedWindowID: entry.window.id,
-                        duration: 3.0
-                    )
-                }
+            } else {
+                restoreWindowID = nil
             }
 
             state = working
-            return .placed(destinationScope, restoreTarget?.windowID)
+            return .placed(destinationScope, restoreWindowID)
         }
 
         switch decision {
@@ -2999,9 +2990,78 @@ public final class LayoutMaintainer {
         }
     }
 
+    /// Choisit l'identifiant d'une nouvelle stage lorsqu'une règle `--stage-position N` vise
+    /// une position au-delà des stages visibles/vides actuelles : préfère `StageID(String(N))`
+    /// s'il n'existe pas déjà dans `scope.stages` (pour ne jamais mélanger avec une stage qui
+    /// contient des membres persistés fermés), sinon le prochain identifiant numérique libre.
+    private static func stageIDForMissingPosition(_ position: Int, in scope: PersistentStageScope) -> StageID {
+        let preferred = StageID(rawValue: String(position))
+        if !scope.stages.contains(where: { $0.id == preferred }) {
+            return preferred
+        }
+        let numericIDs = scope.stages.compactMap { Int($0.id.rawValue) }
+        let (next, overflow) = (numericIDs.max() ?? scope.stages.count).addingReportingOverflow(1)
+        guard !overflow else { return StageID(rawValue: "stage-\(UUID().uuidString.prefix(8).lowercased())") }
+        return StageID(rawValue: String(next))
+    }
+
+    /// Protège la stage active et l'écran de travail lors d'un placement silencieux (`follow == false`),
+    /// qu'il vienne d'une règle ponctuelle (`add-once`) ou d'une règle persistante (`[[rules]]`).
+    private func preserveFocusForSilentPlacement(
+        placedWindowID: WindowID,
+        destinationDisplayID: DisplayID,
+        destinationDesktopID: DesktopID,
+        destinationStageID: StageID,
+        targetScope: PersistentStageScope,
+        sourceDisplayID: DisplayID?,
+        oneShotRule: OneShotWindowRule?,
+        state: inout PersistentStageState,
+        snapshot: DaemonSnapshot
+    ) -> WindowID? {
+        let restoreTarget = previousActiveWindow(
+            excluding: placedWindowID,
+            rule: oneShotRule,
+            sourceDisplayID: sourceDisplayID,
+            state: state,
+            snapshot: snapshot
+        )
+        if let restoreDisplayID = restoreTarget?.displayID
+            ?? oneShotRule?.returnDisplayID.map(DisplayID.init(rawValue:))
+            ?? lastObservedActiveDisplayID {
+            state.activeDisplayID = restoreDisplayID
+        }
+        if targetScope.activeStageID != destinationStageID {
+            state.protectCommandFocus(
+                displayID: destinationDisplayID,
+                desktopID: destinationDesktopID,
+                stageID: targetScope.activeStageID,
+                windowID: targetScope.stages.first(where: { $0.id == targetScope.activeStageID })?.focusedWindowID,
+                staleFocusedWindowID: placedWindowID,
+                duration: 3.0
+            )
+        }
+        let protectedReturnDisplayID = restoreTarget?.displayID ?? sourceDisplayID
+        if let protectedReturnDisplayID, protectedReturnDisplayID != destinationDisplayID {
+            let returnActiveScope = state.scope(
+                displayID: protectedReturnDisplayID,
+                desktopID: state.currentDesktopID(for: protectedReturnDisplayID)
+            )
+            state.protectCommandFocus(
+                displayID: protectedReturnDisplayID,
+                desktopID: returnActiveScope.desktopID,
+                stageID: returnActiveScope.activeStageID,
+                windowID: restoreTarget?.windowID
+                    ?? returnActiveScope.stages.first(where: { $0.id == returnActiveScope.activeStageID })?.focusedWindowID,
+                staleFocusedWindowID: placedWindowID,
+                duration: 3.0
+            )
+        }
+        return restoreTarget?.windowID
+    }
+
     private func previousActiveWindow(
         excluding excludedID: WindowID,
-        rule: OneShotWindowRule,
+        rule: OneShotWindowRule?,
         sourceDisplayID: DisplayID?,
         state: PersistentStageState,
         snapshot: DaemonSnapshot
@@ -3022,14 +3082,14 @@ public final class LayoutMaintainer {
 
         // 1. Si le focus a été observé après l'armement de la règle, préférer ce focus le plus récent ;
         // sinon préférer la fenêtre focalisée capturée au moment exact de `roadie rules add-once`.
-        let observedAfterRule = lastObservedFocusedAt.map { $0 > rule.createdAt } ?? false
+        let observedAfterRule = rule.flatMap { r in lastObservedFocusedAt.map { $0 > r.createdAt } } ?? false
         if observedAfterRule,
            let previous = lastObservedFocusedWindowID,
            previous != excludedID,
            let displayID = activeMemberDisplayByID[previous] {
             return (previous, displayID)
         }
-        if let armedFocus = rule.returnFocusWindowID,
+        if let armedFocus = rule?.returnFocusWindowID,
            armedFocus != excludedID,
            let displayID = activeMemberDisplayByID[armedFocus] {
             return (armedFocus, displayID)
@@ -3047,7 +3107,7 @@ public final class LayoutMaintainer {
         }
         // 4. Repli : fenêtre focalisée de la stage active de l'écran d'origine (retour armé → dernier actif → source → courant).
         let preferredDisplays: [DisplayID] = [
-            rule.returnDisplayID.map(DisplayID.init(rawValue:)),
+            rule?.returnDisplayID.map(DisplayID.init(rawValue:)),
             lastObservedActiveDisplayID,
             sourceDisplayID,
             state.activeDisplayID
@@ -3287,7 +3347,7 @@ public final class LayoutMaintainer {
         enum PlacementDecision {
             case skipped(String, StageScope?)
             case deferred
-            case placed(RulePlacementDestination)
+            case placed(RulePlacementDestination, WindowID?)
         }
         let decision: PlacementDecision = store.mutate { state in
             var working = state
@@ -3300,6 +3360,9 @@ public final class LayoutMaintainer {
             if entry.scope == destination.scope {
                 return .skipped("already on target", destination.scope)
             }
+            for scopeIndex in working.scopes.indices {
+                working.scopes[scopeIndex].remove(windowID: entry.window.id)
+            }
             var targetScope = working.scope(displayID: destination.scope.displayID, desktopID: destination.scope.desktopID)
             targetScope.ensureStage(destination.scope.stageID)
             if destination.follow {
@@ -3307,16 +3370,30 @@ public final class LayoutMaintainer {
                 working.switchDesktop(displayID: destination.scope.displayID, to: destination.scope.desktopID)
                 working.focusDisplay(destination.scope.displayID)
             }
-            for scopeIndex in working.scopes.indices {
-                working.scopes[scopeIndex].remove(windowID: entry.window.id)
-            }
-            targetScope.assign(window: entry.window, to: destination.scope.stageID)
+            targetScope.assign(window: entry.window, to: destination.scope.stageID, focusWindow: destination.follow)
             working.update(targetScope)
             working.updatePinHomeScope(windowID: entry.window.id, to: destination.scope)
+            let restoreWindowID: WindowID?
+            if !destination.follow {
+                restoreWindowID = preserveFocusForSilentPlacement(
+                    placedWindowID: entry.window.id,
+                    destinationDisplayID: destination.scope.displayID,
+                    destinationDesktopID: destination.scope.desktopID,
+                    destinationStageID: destination.scope.stageID,
+                    targetScope: targetScope,
+                    sourceDisplayID: entry.scope?.displayID,
+                    oneShotRule: nil,
+                    state: &working,
+                    snapshot: snapshot
+                )
+            } else {
+                restoreWindowID = nil
+            }
             state = working
-            return .placed(destination)
+            return .placed(destination, restoreWindowID)
         }
         let destination: RulePlacementDestination
+        let candidateRestoreID: WindowID?
         switch decision {
         case .skipped(let reason, let target):
             appendPlacementEvent("rule.placement_skipped", application: application, entry: entry, destination: target, reason: reason)
@@ -3324,22 +3401,36 @@ public final class LayoutMaintainer {
         case .deferred:
             appendPlacementEvent("rule.placement_deferred", application: application, entry: entry, reason: "destination unavailable")
             return .deferred
-        case .placed(let placed):
+        case .placed(let placed, let restoreID):
             destination = placed
+            candidateRestoreID = restoreID
         }
 
         if let sourceScope = entry.scope {
             service.removeLayoutIntent(scope: sourceScope)
         }
         service.removeLayoutIntent(scope: destination.scope)
+        let restoreID: WindowID?
+        if !destination.follow,
+           let candidateRestoreID,
+           snapshot.focusedWindowID != candidateRestoreID {
+            restoreID = candidateRestoreID
+        } else {
+            restoreID = nil
+        }
+        var extraPayload: [String: AutomationPayload] = [:]
+        if let restoreID {
+            extraPayload["restoreFocusWindowID"] = .string(String(restoreID.rawValue))
+        }
         appendPlacementEvent(
             "rule.placement_applied",
             application: application,
             entry: entry,
             destination: destination.scope,
-            reason: "placed"
+            reason: "placed",
+            extra: extraPayload
         )
-        return .placed(RulePlacement(window: entry.window, follow: destination.follow))
+        return .placed(RulePlacement(window: entry.window, follow: destination.follow, restorePreviousFocusWindowID: restoreID))
     }
 
     /// Fenêtre déplacée à la main sur un autre écran : adoptée par la stage active de cet écran,

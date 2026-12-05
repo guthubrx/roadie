@@ -12,7 +12,7 @@ extension SettingsCatalog {
             "gaps_outer": tr("Marge générale (points)", "General gap (points)"), "gaps_outer_top": tr("Marge en haut (points)", "Top gap (points)"),
             "gaps_outer_right": tr("Marge à droite (points)", "Right gap (points)"), "gaps_outer_bottom": tr("Marge en bas (points)", "Bottom gap (points)"),
             "gaps_outer_left": tr("Marge à gauche (points)", "Left gap (points)"), "app": tr("Application", "App"), "app_regex": tr("Application (expression régulière)", "App (regular expression)"),
-            "title": tr("Titre", "Title"), "title_regex": tr("Titre (expression régulière)", "Title (regular expression)"), "role": tr("Rôle d'accessibilité", "Accessibility role"),
+            "title": tr("Titre", "Title"), "title_regex": tr("Titre (expression régulière)", "Title (regular expression)"), "command_regex": tr("Ligne de commande (expression régulière)", "Command line (regular expression)"), "role": tr("Rôle d'accessibilité", "Accessibility role"),
             "subrole": tr("Sous-rôle d'accessibilité", "Accessibility subrole"), "display": tr("Écran", "Display"), "desktop": tr("Bureau", "Desktop"), "stage": "Stage",
             "manage": tr("Gérer la fenêtre", "Manage the window"), "exclude": tr("Exclure du tuilage", "Exclude from tiling"), "follow": tr("Suivre l'assignation", "Follow the assignment"),
             "floating": tr("Rendre flottante", "Make floating"), "emit_event": tr("Émettre un événement", "Emit an event"), "remember_frame": tr("Retenir la place", "Remember its place"), "assign_desktop": tr("Envoyer vers le bureau", "Send to desktop"),
@@ -146,7 +146,7 @@ extension SettingsCatalog {
             var fields = [field("id", tr("Identifiant", "Identifier"), required: true), field("enabled", tr("Activée", "On"), .bool, value: .bool(true)),
                           field("priority", tr("Priorité", "Priority"), .int(nil), value: .int(0)),
                           field("stop_processing", tr("Arrêter après cette règle", "Stop after this rule"), .bool, value: .bool(false))]
-            fields += ["app", "app_regex", "title", "title_regex", "role", "subrole", "display", "desktop", "stage"].map { field("match." + $0, tr("Critère : ", "Match: ") + (labels[$0] ?? $0)) }
+            fields += ["app", "app_regex", "title", "title_regex", "command_regex", "role", "subrole", "display", "desktop", "stage"].map { field("match." + $0, tr("Critère : ", "Match: ") + (labels[$0] ?? $0)) }
             fields.append(field("match.is_floating", tr("Fenêtre flottante", "Floating window"), .bool))
             fields += ["manage", "exclude", "follow", "floating", "emit_event", "remember_frame"].map { field("action." + $0, tr("Action : ", "Action: ") + (labels[$0] ?? $0), .bool) }
             fields += ["assign_desktop", "assign_display", "assign_stage", "scratchpad"].map { field("action." + $0, tr("Action : ", "Action: ") + (labels[$0] ?? $0)) }

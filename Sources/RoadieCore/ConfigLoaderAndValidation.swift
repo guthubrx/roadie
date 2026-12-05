@@ -286,7 +286,7 @@ private enum ConfigValidationRules {
             "experimental.target_record": ["enabled", "replay_enabled", "directory", "default_duration_seconds", "max_duration_seconds", "max_events", "include_mouse_moves", "include_key_events", "include_ax_context", "record_text_input", "indicator", "navrail_bottom_offset"],
             "rules": ["id", "enabled", "priority", "stop_processing", "match", "action"],
             "shortcuts": ["keys", "command", "enabled", "btt_uuid"],
-            "rules.match": ["app", "app_regex", "title", "title_regex", "role", "subrole", "display", "desktop", "stage", "is_floating"],
+            "rules.match": ["app", "app_regex", "title", "title_regex", "command_regex", "role", "subrole", "display", "desktop", "stage", "is_floating"],
             "rules.action": ["manage", "exclude", "assign_desktop", "assign_display", "assign_stage", "follow", "floating", "layout", "gap_override", "scratchpad", "emit_event", "remember_frame"],
             "clipboard": ["enabled", "max_items", "retention_days", "excluded_bundles"],
             "snippets": ["enabled", "auto_expand", "items"],

@@ -37,7 +37,8 @@ public enum WindowRuleValidator {
     private static func regexErrors(rule: WindowRule, path: String) -> [ConfigValidationItem] {
         [
             ("app_regex", rule.match.appRegex),
-            ("title_regex", rule.match.titleRegex)
+            ("title_regex", rule.match.titleRegex),
+            ("command_regex", rule.match.commandRegex)
         ].compactMap { key, pattern -> ConfigValidationItem? in
             guard let pattern else { return nil }
             do {
@@ -60,6 +61,7 @@ private extension RuleMatch {
             appRegex == nil &&
             title == nil &&
             titleRegex == nil &&
+            commandRegex == nil &&
             role == nil &&
             subrole == nil &&
             display == nil &&

@@ -501,6 +501,7 @@ private extension RuleMatch {
             appRegex.map { "app_regex=\($0)" },
             title.map { "title=\($0)" },
             titleRegex.map { "title_regex=\($0)" },
+            commandRegex.map { "command_regex=\($0)" },
             role.map { "role=\($0)" },
             subrole.map { "subrole=\($0)" },
             display.map { "display=\($0)" },

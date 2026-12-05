@@ -231,6 +231,7 @@ public final class WindowRuleAffinityService: @unchecked Sendable {
             append("app_regex", rule.match.appRegex, to: &lines)
             append("title", rule.match.title, to: &lines)
             append("title_regex", rule.match.titleRegex, to: &lines)
+            append("command_regex", rule.match.commandRegex, to: &lines)
             append("role", rule.match.role, to: &lines)
             append("subrole", rule.match.subrole, to: &lines)
             append("display", rule.match.display, to: &lines)

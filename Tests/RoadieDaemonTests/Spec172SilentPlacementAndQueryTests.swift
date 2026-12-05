@@ -490,4 +490,244 @@ struct Spec172SilentPlacementAndQueryTests {
         // Le focus revient sur Firefox (377712, écran 2), JAMAIS sur TextEdit (377770, écran 1).
         #expect(provider.focusedID == d2Firefox.id)
     }
+
+    @Test
+    func deferredOneShotRuleNeverBlocksSubsequentMatchingRule() throws {
+        let store = StageStore(path: tempPath("spec172-oneshot-no-hol-blocking"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", x: 100)
+        let newChrome = makeWindow(305, app: "Google Chrome", bundleID: "com.google.Chrome", title: "about:blank", pid: 9101, x: 140)
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let oneShotStore = OneShotWindowRulesStore()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_200)
+        // Règle 1 en tête de file visant un écran débranché -> renvoie `.deferred`.
+        let deferredRule = OneShotWindowRule(
+            id: "once-deferred",
+            app: "Google Chrome",
+            display: "DISCONNECTED-DISPLAY",
+            stage: "7",
+            follow: false,
+            createdAt: t0,
+            ttlSeconds: 120
+        )
+        // Règle 2 derrière visant la stage 4 sur l'écran courant -> doit s'appliquer sans être bloquée.
+        let validRule = OneShotWindowRule(
+            id: "once-valid-stage4",
+            app: "Google Chrome",
+            stage: "4",
+            follow: false,
+            returnFocusWindowID: workWin.id,
+            returnDisplayID: display1.id.rawValue,
+            createdAt: t0.addingTimeInterval(1),
+            ttlSeconds: 120
+        )
+        #expect(oneShotStore.add(deferredRule, now: t0))
+        #expect(oneShotStore.add(validRule, now: t0.addingTimeInterval(1)))
+
+        let provider = PowerUserProvider(displays: [display1], windows: [workWin, newChrome])
+        provider.focusedID = newChrome.id
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let maintainer = LayoutMaintainer(
+            service: snapshots,
+            events: EventLog(),
+            ruleEngine: nil,
+            store: store,
+            oneShotRules: oneShotStore,
+            now: { t0.addingTimeInterval(2) }
+        )
+
+        _ = maintainer.tick(cause: "ax:created")
+
+        let postScope = try #require(store.state().scopes.first { $0.displayID == display1.id })
+        #expect(postScope.stages.first { $0.id == StageID(rawValue: "4") }?.members.contains { $0.windowID == newChrome.id } == true)
+        #expect(postScope.activeStageID == StageID(rawValue: "8"))
+        #expect(provider.focusedID == workWin.id)
+        // La règle valide a été consommée ; la règle différée reste en attente de son écran.
+        #expect(oneShotStore.list(now: t0.addingTimeInterval(3)).map(\.id) == ["once-deferred"])
+    }
+
+    @Test
+    func oneShotStagePositionBeyondVisibleCountCreatesDedicatedStageWithoutMixingDeadMembers() throws {
+        let store = StageStore(path: tempPath("spec172-oneshot-stage-position-create"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", x: 100)
+        let deadWin = makeWindow(199, app: "OldApp", bundleID: "com.old.app", title: "Closed", x: 100)
+        let newChrome = makeWindow(306, app: "Google Chrome", bundleID: "com.google.Chrome", title: "about:blank", pid: 9102, x: 140)
+        // Seule la stage 8 est visible ; la stage 3 contient un membre fermé (non vide, donc pas emptyStageID).
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame)
+                ]),
+                PersistentStage(id: StageID(rawValue: "3"), name: "Stage 3", members: [
+                    PersistentStageMember(windowID: deadWin.id, bundleID: deadWin.bundleID, title: deadWin.title, frame: deadWin.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let oneShotStore = OneShotWindowRulesStore()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_300)
+        let rule = OneShotWindowRule(
+            app: "Google Chrome",
+            display: "1",
+            stagePosition: 4,
+            follow: false,
+            returnFocusWindowID: workWin.id,
+            returnDisplayID: display1.id.rawValue,
+            createdAt: t0,
+            ttlSeconds: 60
+        )
+        #expect(oneShotStore.add(rule, now: t0))
+
+        let provider = PowerUserProvider(displays: [display1], windows: [workWin, newChrome])
+        provider.focusedID = newChrome.id
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let maintainer = LayoutMaintainer(
+            service: snapshots,
+            events: EventLog(),
+            ruleEngine: nil,
+            store: store,
+            oneShotRules: oneShotStore,
+            now: { t0.addingTimeInterval(1) }
+        )
+
+        _ = maintainer.tick(cause: "ax:created")
+
+        let postScope = try #require(store.state().scopes.first { $0.displayID == display1.id })
+        // La stage 4 a été créée proprement, sans mélanger dans la stage 3 ni toucher Work (8).
+        #expect(postScope.stages.first { $0.id == StageID(rawValue: "4") }?.members.contains { $0.windowID == newChrome.id } == true)
+        #expect(postScope.stages.first { $0.id == StageID(rawValue: "3") }?.members.contains { $0.windowID == newChrome.id } == false)
+        #expect(postScope.activeStageID == StageID(rawValue: "8"))
+        #expect(provider.focusedID == workWin.id)
+        #expect(oneShotStore.list(now: t0.addingTimeInterval(2)).isEmpty)
+    }
+
+    @Test
+    func persistentRuleCommandRegexMatchesPlaywrightOnlyAndRestoresFocusWhenNoFollow() throws {
+        let playwrightRule = WindowRule(
+            id: "playwright-chrome-stage4",
+            enabled: true,
+            priority: 100,
+            match: RuleMatch(
+                appRegex: "^(Google Chrome|Chromium|com\\.google\\.Chrome)$",
+                commandRegex: "--(remote-debugging-pipe|enable-automation)|playwright_chromiumdev_profile"
+            ),
+            action: RuleAction(assignStage: "4", follow: false)
+        )
+        #expect(WindowRuleValidator.validate([playwrightRule]).isEmpty)
+
+        let invalidRule = WindowRule(
+            id: "bad-command-regex",
+            match: RuleMatch(commandRegex: "[invalid"),
+            action: RuleAction(assignStage: "4", follow: false)
+        )
+        #expect(WindowRuleValidator.validate([invalidRule]).contains { $0.path == "rules[0].match.command_regex" })
+
+        let chromeWin = makeWindow(401, app: "Google Chrome", bundleID: "com.google.Chrome", title: "about:blank", pid: 0, x: 140)
+        #expect(WindowRuleMatcher.matches(
+            rule: playwrightRule,
+            window: chromeWin,
+            context: WindowRuleMatchContext(commandLine: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-pipe --user-data-dir=/var/folders/x/playwright_chromiumdev_profile-abc")
+        ))
+        #expect(!WindowRuleMatcher.matches(
+            rule: playwrightRule,
+            window: chromeWin,
+            context: WindowRuleMatchContext(commandLine: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        ))
+
+        // Vérifie la restitution du focus sur une règle persistante avec follow = false dans LayoutMaintainer.
+        let store = StageStore(path: tempPath("spec172-persistent-rule-silent-focus"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+        let workWin = makeWindow(101, app: "T3 Code", bundleID: "com.t3tools.t3code", title: "Work", x: 100)
+        let autoWin = makeWindow(402, app: "PlaywrightBrowser", bundleID: "com.test.playwright", title: "about:blank", pid: 9200, x: 140)
+        store.save(PersistentStageState(scopes: [
+            PersistentStageScope(displayID: display1.id, activeStageID: StageID(rawValue: "8"), stages: [
+                PersistentStage(id: StageID(rawValue: "8"), name: "Work", focusedWindowID: workWin.id, members: [
+                    PersistentStageMember(windowID: workWin.id, bundleID: workWin.bundleID, title: workWin.title, frame: workWin.frame)
+                ])
+            ])
+        ], activeDisplayID: display1.id))
+
+        let persistentRule = WindowRule(
+            id: "auto-stage4",
+            priority: 100,
+            match: RuleMatch(app: "PlaywrightBrowser"),
+            action: RuleAction(assignStage: "4", follow: false)
+        )
+        let provider = PowerUserProvider(displays: [display1], windows: [workWin, autoWin])
+        provider.focusedID = autoWin.id
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let maintainer = LayoutMaintainer(
+            service: snapshots,
+            events: EventLog(),
+            ruleEngine: WindowRuleEngine(rules: [persistentRule]),
+            store: store,
+            oneShotRules: OneShotWindowRulesStore()
+        )
+
+        _ = maintainer.tick(cause: "ax:created")
+
+        let postScope = try #require(store.state().scopes.first { $0.displayID == display1.id })
+        #expect(postScope.stages.first { $0.id == StageID(rawValue: "4") }?.members.contains { $0.windowID == autoWin.id } == true)
+        #expect(postScope.activeStageID == StageID(rawValue: "8"))
+        #expect(provider.focusedID == workWin.id)
+    }
+
+    @Test
+    func procArgs2ParserExtractsOnlyArgvAndExcludesEnvironment() {
+        var raw = Data()
+        var argc: Int32 = 3
+        withUnsafeBytes(of: &argc) { raw.append(contentsOf: $0) }
+        raw.append(contentsOf: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".utf8)
+        raw.append(contentsOf: [0, 0, 0, 0]) // NUL + padding d'alignement
+        raw.append(contentsOf: "Google Chrome".utf8); raw.append(0)
+        raw.append(contentsOf: "--remote-debugging-pipe".utf8); raw.append(0)
+        raw.append(contentsOf: "--user-data-dir=/tmp/playwright_chromiumdev_profile-42".utf8); raw.append(0)
+        raw.append(contentsOf: "API_SECRET=do_not_expose".utf8); raw.append(0)
+
+        let parsed = LiveSystemSnapshotProvider.parseProcArgs2(raw)
+        #expect(parsed == "Google Chrome --remote-debugging-pipe --user-data-dir=/tmp/playwright_chromiumdev_profile-42")
+        #expect(!parsed.contains("API_SECRET"))
+        #expect(!LiveSystemSnapshotProvider.resolveProcessCommandLine(pid: getpid()).isEmpty)
+    }
+
+    @Test
+    @MainActor
+    func cliRouterAcceptsCommandRegexOnAddOnceAndRejectsInvalidRegex() throws {
+        let store = StageStore(path: tempPath("spec172-cli-command-regex"))
+        defer { try? FileManager.default.removeItem(at: store.fileURL) }
+        let provider = PowerUserProvider(displays: [display1], windows: [])
+        let snapshots = SnapshotService(provider: provider, frameWriter: PowerUserWriter(provider: provider), config: RoadieConfig(), stageStore: store)
+        let oneShotStore = OneShotWindowRulesStore()
+        let router = CLICommandRouter(makeService: { _ in snapshots }, oneShotRules: oneShotStore)
+
+        let ok = router.run([
+            "rules", "add-once",
+            "--bundle-id", "com.google.Chrome",
+            "--command-regex", "--remote-debugging-pipe",
+            "--stage", "4",
+            "--no-follow",
+            "--json"
+        ])
+        #expect(ok.exitCode == 0)
+        #expect(oneShotStore.list().first?.commandRegex == "--remote-debugging-pipe")
+
+        let invalid = router.run([
+            "rules", "add-once",
+            "--bundle-id", "com.google.Chrome",
+            "--command-regex", "[unterminated",
+            "--stage", "4",
+            "--no-follow"
+        ])
+        #expect(invalid.exitCode == 64)
+    }
 }

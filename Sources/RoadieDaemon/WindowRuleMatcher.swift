@@ -9,6 +9,7 @@ public struct WindowRuleMatchContext: Equatable, Sendable {
     public var desktop: String?
     public var stage: String?
     public var isFloating: Bool?
+    public var commandLine: String?
 
     public init(
         role: String? = nil,
@@ -16,7 +17,8 @@ public struct WindowRuleMatchContext: Equatable, Sendable {
         display: String? = nil,
         desktop: String? = nil,
         stage: String? = nil,
-        isFloating: Bool? = nil
+        isFloating: Bool? = nil,
+        commandLine: String? = nil
     ) {
         self.role = role
         self.subrole = subrole
@@ -24,6 +26,7 @@ public struct WindowRuleMatchContext: Equatable, Sendable {
         self.desktop = desktop
         self.stage = stage
         self.isFloating = isFloating
+        self.commandLine = commandLine
     }
 }
 
@@ -35,7 +38,7 @@ public enum WindowRuleMatcher {
     ) -> Bool {
         guard rule.enabled else { return false }
 
-        return exact(rule.match.app, window.appName) &&
+        guard exact(rule.match.app, window.appName) &&
             regex(rule.match.appRegex, candidates: [window.appName, window.bundleID]) &&
             exact(rule.match.title, window.title) &&
             regex(rule.match.titleRegex, candidates: [window.title]) &&
@@ -45,6 +48,19 @@ public enum WindowRuleMatcher {
             exact(rule.match.desktop, context.desktop) &&
             exact(rule.match.stage, context.stage) &&
             optionalEquals(rule.match.isFloating, context.isFloating)
+        else {
+            return false
+        }
+        if let commandPattern = rule.match.commandRegex {
+            let commandLine = context.commandLine ?? LiveSystemSnapshotProvider.resolveProcessCommandLine(pid: window.pid)
+            return regex(commandPattern, candidates: [commandLine])
+        }
+        return true
+    }
+
+    /// Réutilisable par les règles ponctuelles (`OneShotWindowRule`) via le même cache thread-safe.
+    static func matchesRegex(_ pattern: String, candidate: String) -> Bool {
+        regex(pattern, candidates: [candidate])
     }
 
     public static func firstMatch(
