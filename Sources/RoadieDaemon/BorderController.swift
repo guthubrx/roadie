@@ -165,6 +165,10 @@ public final class BorderController {
             return
         }
         if type == .leftMouseDragged {
+            // Ne pas lancer de polling 8,3 Hz pendant une simple sélection de texte dans le contenu.
+            let mayAffectGeometry = UserInputActivity.shared.isCapturedPointerHeld
+                || (UserInputActivity.shared.currentGesture?.couldAffectWindowGeometry ?? true)
+            guard mayAffectGeometry else { return }
             guard dragTimer == nil else { return }
             let newTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -180,9 +184,12 @@ public final class BorderController {
             dragTimer = newTimer
             RunLoop.main.add(newTimer, forMode: .common)
         } else if type == .leftMouseUp {
+            let wasTrackingDrag = dragTimer != nil
             dragTimer?.invalidate()
             dragTimer = nil
-            requestRefresh()
+            if wasTrackingDrag {
+                requestRefresh()
+            }
         }
     }
 

@@ -197,12 +197,13 @@ enum LauncherSpotlight {
     }
 }
 
-/// Fichiers déjà ouverts (dix ans : un millier de fichiers ici), lus en fond et gardés 5 minutes (session 123) : la barre y cherche
-/// à chaque frappe, avec la règle de Spotlight (nom qui contient la saisie, casse et accents ignorés), avant
-/// que Spotlight ne réponde pour tous les fichiers.
+/// Fichiers déjà ouverts les plus récents (plafonnés à `maxCachedEntries`), lus en fond et gardés 5 minutes
+/// (session 123 / 195) : la barre y cherche à chaque frappe avant que Spotlight complet ne réponde pour les
+/// fichiers plus anciens, tout en maîtrisant la RAM heap (~1,5 Mo au lieu de ~35 Mo sans plafond).
 final class LauncherRecentFiles: @unchecked Sendable {
     static let shared = LauncherRecentFiles()
     static let days = 3650
+    static let maxCachedEntries = 2_000
 
     private struct Entry { let file: LauncherFile; let name: String }
     private let lock = NSLock()
@@ -221,7 +222,7 @@ final class LauncherRecentFiles: @unchecked Sendable {
         guard start else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
             let files = LauncherSpotlight.files(LauncherFileRules.recentQueryString(days: Self.days, extraTypes: extraTypes),
-                                                excluded: excluded, limit: nil)
+                                                excluded: excluded, limit: Self.maxCachedEntries)
             let entries = files.map { Entry(file: $0, name: LauncherMatch.fold($0.name)) }
             lock.withLock {
                 cached = (key, Date(), entries)

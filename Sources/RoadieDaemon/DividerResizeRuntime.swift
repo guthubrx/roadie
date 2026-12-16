@@ -16,7 +16,9 @@ public final class DividerResizeRuntime {
     )
     private var refreshTimer: Timer?
     private var placementTimer: Timer?
+    private var snapshotObservers: [NSObjectProtocol] = []
     private var refreshing = false
+    private var needsAnotherRefresh = false
     private var started = false
     private var lifecycle: UInt64 = 0
 
@@ -31,16 +33,21 @@ public final class DividerResizeRuntime {
     }
 
     public var isDragging: Bool { coordinator.isDragging }
+    var isPollingFallbackActive: Bool { refreshTimer != nil }
 
     public func start() {
         guard !started else { return }
         started = true
         lifecycle &+= 1
-        refreshTimer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+        let trigger: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.requestRefresh() }
         }
-        if let refreshTimer { RunLoop.main.add(refreshTimer, forMode: .common) }
-        Task { await refresh() }
+        snapshotObservers = [
+            NotificationCenter.default.addObserver(forName: .roadieSnapshotDidPublish, object: nil, queue: .main, using: trigger),
+            NotificationCenter.default.addObserver(forName: .roadieWindowFramesDidRepublish, object: nil, queue: .main, using: trigger)
+        ]
+        syncPollingFallback()
+        requestRefresh()
     }
 
     private func begin(_ handle: SplitResizeHandle, at point: CGPoint) -> Bool {
@@ -68,6 +75,9 @@ public final class DividerResizeRuntime {
     public func stop() {
         started = false
         lifecycle &+= 1
+        needsAnotherRefresh = false
+        snapshotObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        snapshotObservers.removeAll()
         refreshTimer?.invalidate()
         placementTimer?.invalidate()
         refreshTimer = nil
@@ -76,16 +86,61 @@ public final class DividerResizeRuntime {
         coordinator.end(cancelled: true)
     }
 
+    /// En mode monolithique (`isQuietReaderReuseEnabled`), chaque snapshot ou republi de cadres
+    /// déclenche `requestRefresh()` directement : aucun polling 6,7 Hz permanent au repos.
+    /// En mode modulaire (processus isolé), un timer de repli à 150 ms avec tolérance reste actif.
+    private func syncPollingFallback() {
+        guard started else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            return
+        }
+        let needsPolling = !service.isQuietReaderReuseEnabled && service.effectiveConfig.tiling.resizeHandles
+        if needsPolling {
+            guard refreshTimer == nil else { return }
+            let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.requestRefresh() }
+            }
+            timer.tolerance = 0.03
+            refreshTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        } else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+        }
+    }
+
+    private func requestRefresh() {
+        guard started else { return }
+        if refreshing {
+            needsAnotherRefresh = true
+            return
+        }
+        let version = lifecycle
+        Task { @MainActor [weak self] in
+            guard let self, self.started, self.lifecycle == version else { return }
+            await self.refresh()
+        }
+    }
+
     private func refresh() async {
         guard started, !refreshing else { return }
+        syncPollingFallback()
         guard service.effectiveConfig.tiling.resizeHandles else {
             controller.stop()
             coordinator.end(cancelled: true)
             return
         }
         refreshing = true
+        needsAnotherRefresh = false
         let version = lifecycle
-        defer { refreshing = false }
+        defer {
+            refreshing = false
+            if started, lifecycle == version, needsAnotherRefresh {
+                needsAnotherRefresh = false
+                requestRefresh()
+            }
+        }
         guard let snapshot = await service.readerSnapshot(followFocus: false), started, version == lifecycle else { return }
         let handles = coordinator.update(snapshot: snapshot)
         if controller.isDragging, !coordinator.isDragging { controller.cancel() }

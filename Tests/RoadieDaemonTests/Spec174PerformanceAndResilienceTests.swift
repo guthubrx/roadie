@@ -316,4 +316,28 @@ struct Spec174PerformanceAndResilienceTests {
         #expect(accepted?.width == 64)
         #expect(accepted?.height == 64)
     }
+
+    @Test
+    @MainActor
+    func dividerResizeRuntimeDisablesPollingInQuietMonolithicModeAndLauncherRecentFilesIsBounded() {
+        #expect(LauncherRecentFiles.maxCachedEntries == 2_000)
+        let display = DisplaySnapshot(
+            id: DisplayID(rawValue: "display-1"),
+            index: 1,
+            name: "Main",
+            frame: Rect(x: 0, y: 0, width: 1600, height: 1000),
+            visibleFrame: Rect(x: 0, y: 25, width: 1600, height: 975),
+            isMain: true
+        )
+        let provider = PowerUserProvider(displays: [display], windows: [])
+        let writer = PowerUserWriter(provider: provider)
+        let service = SnapshotService(provider: provider, frameWriter: writer, config: RoadieConfig())
+        service.enableQuietReaderReuse(cap: 60)
+
+        let runtime = DividerResizeRuntime(service: service)
+        runtime.start()
+        defer { runtime.stop() }
+        // En mode monolithique (`isQuietReaderReuseEnabled`), aucun timer 0,15 s permanent.
+        #expect(!runtime.isPollingFallbackActive)
+    }
 }
