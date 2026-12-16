@@ -364,9 +364,116 @@ public final class BorderController {
 
 }
 
+/// Découpe une bordure rectangulaire en 4 bandes périmétriques non chevauchantes (haut, bas, gauche,
+/// droite) afin de ne pas allouer de tampon graphique Retina pour l'intérieur transparent de la fenêtre
+/// (divise la VRAM de ~45 Mo à ~1 Mo sur un grand écran, tout en gardant un tracé arrondi identique
+/// au pixel près grâce au découpage exact du même `CGPath` global). Fonction pure, testable sans AppKit.
+enum BorderStripLayout {
+    struct Strip: Equatable, Sendable {
+        var frame: CGRect
+        var hostsGroupPill: Bool
+    }
+
+    static func compute(
+        expanded: CGRect,
+        thickness: CGFloat,
+        cornerRadius: CGFloat,
+        hasGroupLabel: Bool
+    ) -> [Strip] {
+        guard expanded.width > 0, expanded.height > 0 else { return [] }
+        let strokeRect = CGRect(origin: .zero, size: expanded.size).insetBy(dx: thickness / 2, dy: thickness / 2)
+        let clampedRadius = strokeRect.width > 0 && strokeRect.height > 0
+            ? min(cornerRadius, strokeRect.width / 2, strokeRect.height / 2)
+            : 0
+        // Chaque bande horizontale couvre toute l'épaisseur du trait + le rayon d'arrondi (+ 1 pt AA).
+        let baseCap = max(ceil(thickness + clampedRadius + 1), ceil(thickness + 2))
+        // Si la pastille de groupe est présente en haut à droite, la bande haute inclut sa hauteur.
+        let topCap = hasGroupLabel ? max(baseCap, ceil(thickness + BorderGroupPill.topMargin + 30)) : baseCap
+        let bottomCap = baseCap
+        let sideWidth = ceil(thickness + 2)
+
+        // Fenêtre trop petite pour que la découpe soit rentable : une seule bande pleine taille.
+        guard expanded.height > topCap + bottomCap + 2,
+              expanded.width > sideWidth * 2 + 2
+        else {
+            return [Strip(frame: expanded, hostsGroupPill: true)]
+        }
+
+        let middleHeight = expanded.height - topCap - bottomCap
+        let middleMinY = expanded.minY + bottomCap
+        return [
+            Strip(
+                frame: CGRect(x: expanded.minX, y: expanded.maxY - topCap, width: expanded.width, height: topCap),
+                hostsGroupPill: true
+            ),
+            Strip(
+                frame: CGRect(x: expanded.minX, y: expanded.minY, width: expanded.width, height: bottomCap),
+                hostsGroupPill: false
+            ),
+            Strip(
+                frame: CGRect(x: expanded.minX, y: middleMinY, width: sideWidth, height: middleHeight),
+                hostsGroupPill: false
+            ),
+            Strip(
+                frame: CGRect(x: expanded.maxX - sideWidth, y: middleMinY, width: sideWidth, height: middleHeight),
+                hostsGroupPill: false
+            )
+        ]
+    }
+}
+
 @MainActor
-private final class BorderPanel: NSPanel, BorderRendering {
-    private let borderView = BorderView()
+private final class BorderPanel: BorderRendering {
+    private let strips: [BorderStripPanel] = (0..<4).map { _ in BorderStripPanel() }
+    private var lastModel: BorderRenderModel?
+    private var visible = false
+
+    func hide() {
+        guard visible else { return }
+        visible = false
+        lastModel = nil
+        for strip in strips {
+            strip.hideAndRelease()
+        }
+    }
+
+    func render(_ model: BorderRenderModel) {
+        // FR-023 : aucun travail de fenêtre si rien n'a changé depuis le dernier rendu visible.
+        guard !visible || lastModel != model else { return }
+        let expanded = model.frame.insetBy(dx: -model.thickness / 2, dy: -model.thickness / 2)
+        let layout = BorderStripLayout.compute(
+            expanded: expanded,
+            thickness: model.thickness,
+            cornerRadius: model.cornerRadius,
+            hasGroupLabel: model.groupLabel != nil
+        )
+        guard !layout.isEmpty else {
+            hide()
+            return
+        }
+        visible = true
+        lastModel = model
+        for index in strips.indices {
+            if index < layout.count {
+                let spec = layout[index]
+                strips[index].render(
+                    stripFrame: spec.frame,
+                    expandedFrame: expanded,
+                    color: model.color,
+                    thickness: model.thickness,
+                    cornerRadius: model.cornerRadius,
+                    groupLabel: spec.hostsGroupPill ? model.groupLabel : nil
+                )
+            } else {
+                strips[index].hideAndRelease()
+            }
+        }
+    }
+}
+
+@MainActor
+private final class BorderStripPanel: NSPanel {
+    private let borderView = BorderStripView()
 
     init() {
         super.init(
@@ -385,38 +492,48 @@ private final class BorderPanel: NSPanel, BorderRendering {
         contentView = borderView
     }
 
-    func hide() {
+    func hideAndRelease() {
         if isVisible { orderOut(nil) }
+        if frame != .zero { setFrame(.zero, display: false) }
     }
 
-    func render(_ model: BorderRenderModel) {
-        let expanded = model.frame.insetBy(dx: -model.thickness / 2, dy: -model.thickness / 2)
-        // FR-023 : aucun travail de fenêtre si rien n'a changé depuis le dernier rendu visible.
-        guard !isVisible
-            || expanded != self.frame
-            || model.color != borderView.color
-            || model.thickness != borderView.thickness
-            || model.cornerRadius != borderView.cornerRadius
-            || model.groupLabel != borderView.groupLabel
-        else { return }
-        if model.color != borderView.color { borderView.color = model.color }
-        if model.thickness != borderView.thickness { borderView.thickness = model.thickness }
-        if model.cornerRadius != borderView.cornerRadius { borderView.cornerRadius = model.cornerRadius }
-        if model.groupLabel != borderView.groupLabel { borderView.groupLabel = model.groupLabel }
-        if expanded != self.frame { setFrame(expanded, display: false) }
+    func render(
+        stripFrame: CGRect,
+        expandedFrame: CGRect,
+        color: NSColor,
+        thickness: CGFloat,
+        cornerRadius: CGFloat,
+        groupLabel: String?
+    ) {
+        if stripFrame != self.frame {
+            setFrame(stripFrame, display: false)
+        }
+        borderView.configure(
+            expandedOriginInLocal: CGPoint(
+                x: expandedFrame.minX - stripFrame.minX,
+                y: expandedFrame.minY - stripFrame.minY
+            ),
+            expandedSize: expandedFrame.size,
+            color: color,
+            thickness: thickness,
+            cornerRadius: cornerRadius,
+            groupLabel: groupLabel
+        )
         orderFrontRegardless()
     }
 }
 
 @MainActor
-private final class BorderView: NSView {
-    var color: NSColor = .systemBlue { didSet { updateVisuals() } }
-    var thickness: CGFloat = 2 { didSet { updateVisuals() } }
-    var cornerRadius: CGFloat = 10 { didSet { updateVisuals() } }
-    var groupLabel: String? { didSet { updateVisuals() } }
+private final class BorderStripView: NSView {
+    private var expandedOriginInLocal: CGPoint = .zero
+    private var expandedSize: CGSize = .zero
+    private var color: NSColor = .systemBlue
+    private var thickness: CGFloat = 2
+    private var cornerRadius: CGFloat = 10
+    private var groupLabel: String?
 
-    /// Rendu vectoriel par `CAShapeLayer` : aucun tampon bitmap plein-cadre alloué par CoreAnimation
-    /// pour l'intérieur transparent de la bordure (Lot B).
+    /// Tracé vectoriel du rectangle arrondi complet, clippé strictement à cette bande par
+    /// `layer?.masksToBounds = true` : rendu identique au pixel près, zéro chevauchement d'alpha.
     private let strokeLayer = CAShapeLayer()
     private let pillView = BorderGroupPillView()
 
@@ -426,6 +543,7 @@ private final class BorderView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = nil
+        layer?.masksToBounds = true
         strokeLayer.fillColor = nil
         layer?.addSublayer(strokeLayer)
         pillView.isHidden = true
@@ -434,6 +552,23 @@ private final class BorderView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(
+        expandedOriginInLocal: CGPoint,
+        expandedSize: CGSize,
+        color: NSColor,
+        thickness: CGFloat,
+        cornerRadius: CGFloat,
+        groupLabel: String?
+    ) {
+        self.expandedOriginInLocal = expandedOriginInLocal
+        self.expandedSize = expandedSize
+        self.color = color
+        self.thickness = thickness
+        self.cornerRadius = cornerRadius
+        self.groupLabel = groupLabel
+        updateVisuals()
     }
 
     override func layout() {
@@ -450,7 +585,8 @@ private final class BorderView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         strokeLayer.frame = bounds
-        let rect = bounds.insetBy(dx: thickness / 2, dy: thickness / 2)
+        let fullRect = CGRect(origin: expandedOriginInLocal, size: expandedSize)
+        let rect = fullRect.insetBy(dx: thickness / 2, dy: thickness / 2)
         if rect.width > 0, rect.height > 0 {
             let clampedRadius = min(cornerRadius, rect.width / 2, rect.height / 2)
             strokeLayer.path = CGPath(roundedRect: rect, cornerWidth: clampedRadius, cornerHeight: clampedRadius, transform: nil)
@@ -482,11 +618,12 @@ private final class BorderView: NSView {
             .paragraphStyle: paragraph
         ]
         let text = NSAttributedString(string: groupLabel, attributes: attributes)
-        guard let geometry = BorderGroupPill.geometry(bounds: bounds, thickness: thickness, textSize: text.size()) else {
+        let fullBounds = CGRect(origin: .zero, size: expandedSize)
+        guard let geometry = BorderGroupPill.geometry(bounds: fullBounds, thickness: thickness, textSize: text.size()) else {
             pillView.isHidden = true
             return
         }
-        pillView.frame = geometry.pill
+        pillView.frame = geometry.pill.offsetBy(dx: expandedOriginInLocal.x, dy: expandedOriginInLocal.y)
         pillView.color = color
         pillView.text = text
         pillView.textRect = CGRect(

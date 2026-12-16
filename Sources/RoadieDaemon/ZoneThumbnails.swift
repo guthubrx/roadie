@@ -258,6 +258,7 @@ final class ZoneHighlight {
     func hide() {
         hideTask?.cancel()
         panel?.orderOut(nil)
+        panel?.setFrame(.zero, display: false)
     }
 
     private static func makePanel() -> NSPanel {

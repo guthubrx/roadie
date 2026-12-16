@@ -154,7 +154,11 @@ public final class TickScheduler {
             current.dueAt = max(current.dueAt, releaseDue)
             pending = current
         }
-        request(cause: "drag", delay: .event)
+        if gestureEnded {
+            request(cause: "drag", delay: .event)
+        } else {
+            arm()
+        }
     }
 
     /// Réarme le minuteur sans passe (T219) : une commande vient d'appliquer un arbre et le

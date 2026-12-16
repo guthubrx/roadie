@@ -459,8 +459,10 @@ public final class DaemonStatusPublisher {
         self.configService = configService
     }
 
+    private let writeQueue = DispatchQueue(label: "com.roadie.daemon-status.writer", qos: .utility)
+
     @discardableResult
-    public func publish(now: Date = Date()) -> Bool {
+    public func publish(now: Date = Date(), asyncWrite: Bool = false) -> Bool {
         _ = configService.currentConfig()
         let configState = configService.state
         let status = DaemonStatus(
@@ -477,6 +479,18 @@ public final class DaemonStatusPublisher {
             )
         )
         guard status.needsRewrite(comparedTo: lastWritten) else { return false }
+        if asyncWrite {
+            lastWritten = status
+            let targetPath = path
+            writeQueue.async {
+                do {
+                    try status.write(to: targetPath)
+                } catch {
+                    fputs("roadied: daemon status not written: \(error)\n", stderr)
+                }
+            }
+            return true
+        }
         do {
             try status.write(to: path)
             lastWritten = status

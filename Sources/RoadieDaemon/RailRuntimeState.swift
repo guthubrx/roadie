@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RoadieCore
 
 public struct RailRuntimeState: Equatable, Codable, Sendable {
@@ -37,9 +38,16 @@ public struct RailRuntimeStateStore: Sendable {
         self.url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
     }
 
-    /// Lecture sans verrou (écriture atomique par rename, cf. `JSONPersistence.load`).
+    /// Lecture sans verrou avec cache indexé par date de modification / taille (`stat`),
+    /// évitant d'ouvrir et décoder `rail.json` sur disque à chaque appel `outerGaps`.
     public func load() -> RailRuntimeState {
-        JSONPersistence.load(RailRuntimeState.self, from: url, default: RailRuntimeState())
+        let stamp = fileModificationStamp(url.path)
+        if let cached = RailRuntimeStateCache.shared.state(for: url.path, stamp: stamp) {
+            return cached
+        }
+        let loaded = JSONPersistence.load(RailRuntimeState.self, from: url, default: RailRuntimeState())
+        RailRuntimeStateCache.shared.store(loaded, for: url.path, stamp: stamp)
+        return loaded
     }
 
     public func save(_ state: RailRuntimeState) {
@@ -87,10 +95,44 @@ public struct RailRuntimeStateStore: Sendable {
     /// n'annonce pas un succès perdu (REL-021). L'erreur part sur stderr.
     private func mutate<R>(_ body: (inout RailRuntimeState) -> R) -> R? {
         do {
-            return try JSONPersistence.mutateChecked(RailRuntimeState.self, at: url, default: RailRuntimeState(), label: "rail runtime state", body)
+            var latestState: RailRuntimeState?
+            let result = try JSONPersistence.mutateChecked(RailRuntimeState.self, at: url, default: RailRuntimeState(), label: "rail runtime state") { state in
+                let value = body(&state)
+                latestState = state
+                return value
+            }
+            if let latestState {
+                RailRuntimeStateCache.shared.store(latestState, for: url.path, stamp: fileModificationStamp(url.path))
+            } else {
+                RailRuntimeStateCache.shared.invalidate(path: url.path)
+            }
+            return result
         } catch {
             fputs("roadie: \(error)\n", stderr)
             return nil
         }
+    }
+}
+
+/// Cache mémoire de `RailRuntimeState` par chemin, invalidé dès que `stat` change ou après écriture.
+private final class RailRuntimeStateCache: Sendable {
+    private struct Entry: Sendable {
+        var stamp: [Int64]
+        var state: RailRuntimeState
+    }
+
+    static let shared = RailRuntimeStateCache()
+    private let entries = OSAllocatedUnfairLock(initialState: [String: Entry]())
+
+    func state(for path: String, stamp: [Int64]) -> RailRuntimeState? {
+        entries.withLock { $0[path].flatMap { $0.stamp == stamp ? $0.state : nil } }
+    }
+
+    func store(_ state: RailRuntimeState, for path: String, stamp: [Int64]) {
+        entries.withLock { $0[path] = Entry(stamp: stamp, state: state) }
+    }
+
+    func invalidate(path: String) {
+        entries.withLock { _ = $0.removeValue(forKey: path) }
     }
 }

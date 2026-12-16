@@ -178,8 +178,9 @@ func startDaemonStatusPublisher(mode: String) {
     publisher.publish()
     daemonStatusPublisher = publisher
     let timer = Timer(timeInterval: 5, repeats: true) { _ in
-        MainActor.assumeIsolated { _ = daemonStatusPublisher?.publish() }
+        MainActor.assumeIsolated { _ = daemonStatusPublisher?.publish(asyncWrite: true) }
     }
+    timer.tolerance = 1.5
     RunLoop.main.add(timer, forMode: .common)
 }
 
@@ -299,6 +300,7 @@ func startCommandSocketComponent() {
 func startRestoreSafetyComponent() {
     let controller = RestoreSafetyRuntimeController(
         service: RestoreSafetyService(service: service),
+        snapshotService: service,
         stageStore: service.effectiveStageStore,
         pid: ProcessInfo.processInfo.processIdentifier
     )
@@ -765,18 +767,21 @@ func resolvedArguments() -> [String] {
 /// changement de stage active et toutes les 30 s, restauration des fenêtres masquées à l'arrêt.
 @MainActor
 final class RestoreSafetyRuntimeController {
-    private static let checkInterval: TimeInterval = 2
     private static let snapshotInterval: TimeInterval = 30
 
     private let service: RestoreSafetyService
+    private let snapshotService: SnapshotService
     private let stageStore: StageStore
     private let pid: Int32
     private var lastStageSignature: [String] = []
     private var lastSnapshotAt: Date = .distantPast
     private var snapshotTask: Task<Void, Never>?
+    private var snapshotObserver: NSObjectProtocol?
+    private var periodicTimer: Timer?
 
-    init(service: RestoreSafetyService, stageStore: StageStore, pid: Int32) {
+    init(service: RestoreSafetyService, snapshotService: SnapshotService, stageStore: StageStore, pid: Int32) {
         self.service = service
+        self.snapshotService = snapshotService
         self.stageStore = stageStore
         self.pid = pid
     }
@@ -796,24 +801,40 @@ final class RestoreSafetyRuntimeController {
         writeSnapshot()
         startWatcher()
         ShutdownRegistry.register { [self] in
+            if let observer = snapshotObserver {
+                NotificationCenter.default.removeObserver(observer)
+                snapshotObserver = nil
+            }
+            periodicTimer?.invalidate()
+            periodicTimer = nil
             snapshotTask?.cancel()
             writeSnapshot()
             let result = service.finishRun(pid: pid)
             print("restore-shutdown unhidden=\(result.applied) failed=\(result.failed)")
             fflush(stdout)
         }
-        // Comparer la stage active à chaque tick évite de dépendre des commandes de stage.
-        let timer = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
+        // Événementiel sur chaque snapshot publié en mémoire (zéro lecture disque toutes les 2 s sur @MainActor),
+        // complété par un battement périodique de 30 s avec tolérance pour le coalescing d'énergie macOS.
+        snapshotObserver = NotificationCenter.default.addObserver(
+            forName: .roadieSnapshotDidPublish,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated { self?.snapshotIfNeeded() }
         }
+        let timer = Timer(timeInterval: Self.snapshotInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.snapshotIfNeeded() }
+        }
+        timer.tolerance = 5
+        periodicTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
     private func snapshotIfNeeded() {
         guard snapshotTask == nil else { return }
-        let changed = stageSignature() != lastStageSignature
-        guard changed || Date().timeIntervalSince(lastSnapshotAt) >= Self.snapshotInterval else { return }
         let signature = stageSignature()
+        let changed = signature != lastStageSignature
+        guard changed || Date().timeIntervalSince(lastSnapshotAt) >= Self.snapshotInterval else { return }
         snapshotTask = Task { [weak self] in
             guard let self else { return }
             defer { self.snapshotTask = nil }
@@ -826,9 +847,21 @@ final class RestoreSafetyRuntimeController {
         }
     }
 
-    /// Une entrée par scope : écran, desktop et stage active. O(s), s = nombre de scopes.
+    /// Une entrée par scope : écran, desktop et stage active. Lit le snapshot mémoire partagé quand
+    /// il existe (0 lecture disque), avec repli sur `stageStore.state()` au démarrage. O(s).
     private func stageSignature() -> [String] {
-        stageStore.state().scopes.map { "\($0.displayID.rawValue)/\($0.desktopID.rawValue)/\($0.activeStageID.rawValue)" }
+        if let snapshot = snapshotService.cachedGestureSnapshot() {
+            var entries: [String] = []
+            for displayID in snapshot.state.displays.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
+                guard let display = snapshot.state.displays[displayID] else { continue }
+                for desktopID in display.desktops.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
+                    guard let desktop = display.desktops[desktopID] else { continue }
+                    entries.append("\(displayID.rawValue)/\(desktopID.rawValue)/\(desktop.activeStageID.rawValue)")
+                }
+            }
+            if !entries.isEmpty { return entries }
+        }
+        return stageStore.state().scopes.map { "\($0.displayID.rawValue)/\($0.desktopID.rawValue)/\($0.activeStageID.rawValue)" }
     }
 
     private func writeSnapshot() {

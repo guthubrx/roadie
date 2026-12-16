@@ -141,7 +141,8 @@ final class RailThumbnailStore {
         displayWidth: CGFloat,
         budget: Int,
         ifNarrowerThan minimumWidth: CGFloat? = nil,
-        parkedWindowIDs: Set<WindowID> = []
+        parkedWindowIDs: Set<WindowID> = [],
+        retainDetailed: Bool = true
     ) -> [WindowID] {
         guard budget > 0, inFlight.isEmpty else { return [] }
         let now = Date()
@@ -160,7 +161,7 @@ final class RailThumbnailStore {
         }, uniquingKeysWith: { first, _ in first })
         inFlight = Set(ids)
         Task { [weak self] in
-            await self?.capture(ids, sizes: sizes, displayWidth: displayWidth)
+            await self?.capture(ids, sizes: sizes, displayWidth: displayWidth, retainDetailed: retainDetailed)
         }
         return ids
     }
@@ -187,7 +188,7 @@ final class RailThumbnailStore {
         ids.contains { !cached.contains($0) && (absentUntil[$0].map { now >= $0 } ?? true) }
     }
 
-    private func capture(_ ids: [WindowID], sizes: [WindowID: CGSize], displayWidth: CGFloat) async {
+    private func capture(_ ids: [WindowID], sizes: [WindowID: CGSize], displayWidth: CGFloat, retainDetailed: Bool) async {
         defer { inFlight.removeAll() }
         let startedAt = Date()
         ids.forEach { attemptedAt[$0] = startedAt }
@@ -218,26 +219,29 @@ final class RailThumbnailStore {
         // dure autant que la plus lente au lieu de leur somme. Chaque tâche enregistre son image.
         let tasks = ids.compactMap { id -> Task<Void, Never>? in
             guard shareableWindows[id] != nil, let size = sizes[id] else { return nil }
-            return Task { @MainActor in await self.captureOne(id, size: size, displayWidth: displayWidth) }
+            return Task { @MainActor in
+                await self.captureOne(id, size: size, displayWidth: displayWidth, retainDetailed: retainDetailed)
+            }
         }
         for task in tasks { await task.value }
     }
 
-    private func captureOne(_ id: WindowID, size: CGSize, displayWidth: CGFloat) async {
+    private func captureOne(_ id: WindowID, size: CGSize, displayWidth: CGFloat, retainDetailed: Bool) async {
         guard let window = shareableWindows[id] else { return }
         guard let cgImage = await screenshot(of: window, size: size, displayWidth: displayWidth) else {
             // Fenêtre fermée ou changée : la prochaine demande la recherche à nouveau.
             shareableWindows.removeValue(forKey: id)
             return
         }
-        guard !cgImage.looksBlank else { return }
-        // Détacher immédiatement le bitmap en sRGB 8 bits : libère l'IOSurface WindowServer de ScreenCaptureKit.
-        let detached = cgImage.detachedSRGBBitmapCopy() ?? cgImage
+        // Contrôle anti-écran-noir et détachement sRGB hors @MainActor : libère la boucle WM/UI
+        // pendant le calcul pixel et détache immédiatement l'IOSurface WindowServer.
+        guard let detached = await Self.processCapturedImage(cgImage) else { return }
         // Taille en points = pixels / 2 : la vignette garde sa netteté sur un écran Retina.
         let image = NSImage(cgImage: detached, size: NSSize(width: detached.width / 2, height: detached.height / 2))
         images[id] = image
-        // Une capture au moins aussi nette remplace la capture nette ; une vignette du rail plus petite non.
-        if image.size.width >= (detailed[id]?.image.size.width ?? 0) * 0.9 {
+        // Le cache haute définition n'est alimenté que si demandé (Vue d'ensemble / sélecteur),
+        // jamais inutilement pour les petites vignettes du rail au repos.
+        if retainDetailed, image.size.width >= (detailed[id]?.image.size.width ?? 0) * 0.9 {
             detailed[id] = (image, Date())
             trimDetailedToLimit(keeping: retainedByOwner.values.reduce(into: Set<WindowID>()) { $0.formUnion($1) })
         }
@@ -245,6 +249,15 @@ final class RailThumbnailStore {
         version += 1
         revisions[id] = version
         NotificationCenter.default.post(name: .roadieThumbnailsDidUpdate, object: nil)
+    }
+
+    /// Exécute `looksBlank` et `detachedSRGBBitmapCopy()` sur un fil utilitaire (hors `@MainActor`).
+    /// Retourne `nil` si la capture est vide/noire.
+    nonisolated static func processCapturedImage(_ cgImage: CGImage) async -> CGImage? {
+        await Task.detached(priority: .utility) {
+            guard !cgImage.looksBlank else { return nil }
+            return cgImage.detachedSRGBBitmapCopy() ?? cgImage
+        }.value
     }
 
     private func trimDetailedToLimit(keeping retained: Set<WindowID>) {
@@ -302,7 +315,7 @@ final class RailThumbnailStore {
         let excluded = sceneApplications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
         guard let raw = await Self.captureImageBounded(contentFilter: filter, configuration: config) else { return nil }
-        return raw.detachedSRGBBitmapCopy() ?? raw
+        return await Task.detached(priority: .utility) { raw.detachedSRGBBitmapCopy() ?? raw }.value
     }
 
     /// Une image initiale par glisser : le ratio du viewport est conservé, même si
@@ -328,7 +341,7 @@ final class RailThumbnailStore {
         config.showsCursor = false; config.scalesToFit = true; config.preservesAspectRatio = true
         config.ignoreShadowsSingleWindow = true
         guard let raw = await Self.captureImageBounded(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config) else { return nil }
-        return raw.detachedSRGBBitmapCopy() ?? raw
+        return await Task.detached(priority: .utility) { raw.detachedSRGBBitmapCopy() ?? raw }.value
     }
 
     private func screenshot(of window: SCWindow, size: CGSize, displayWidth: CGFloat) async -> CGImage? {

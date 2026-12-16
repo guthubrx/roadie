@@ -918,6 +918,7 @@ public struct SnapshotService: Sendable {
         let innerGap = CGFloat(input.config.tiling.gapsInner)
         let displaysByID = Dictionary(input.displays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let pinned = Set(persistedStages.windowPins.map(\.windowID))
+        let gapsContext = makeOuterGapsContext(config: input.config)
         for scopeIndex in persistedStages.scopes.indices {
             let persistentScope = persistedStages.scopes[scopeIndex]
             guard let display = displaysByID[persistentScope.displayID] else { continue }
@@ -930,7 +931,7 @@ public struct SnapshotService: Sendable {
                         count += 1
                     }
                 }
-                let container = display.visibleFrame.cgRect.inset(by: outerGaps(windowCount: liveKeptCount, display: display))
+                let container = display.visibleFrame.cgRect.inset(by: outerGaps(windowCount: liveKeptCount, display: display, context: gapsContext))
                 let confirmedMinimums = processState.confirmedMinimumSizes(for: stage.members, in: scope)
                 let tree = Self.reconciledTree(
                     stage.bspTree ?? .empty,
@@ -2680,9 +2681,25 @@ private extension SnapshotService {
         windowIDs.compactMap { frames[$0] }
     }
 
-    func outerGaps(windowCount: Int, display: DisplaySnapshot? = nil) -> Insets {
-        let config = self.config
-        let railSettings = currentRailSettings()
+    struct OuterGapsContext: Sendable {
+        let config: RoadieConfig
+        let railSettings: RailSettings
+        let railRuntimeState: RailRuntimeState?
+    }
+
+    func makeOuterGapsContext(config: RoadieConfig? = nil) -> OuterGapsContext {
+        let resolvedConfig = config ?? self.config
+        let resolvedRailSettings = currentRailSettings()
+        let runtimeState: RailRuntimeState? = (resolvedRailSettings.autoHide && resolvedRailSettings.layoutMode == "resize")
+            ? railRuntimeStateStore.load()
+            : nil
+        return OuterGapsContext(config: resolvedConfig, railSettings: resolvedRailSettings, railRuntimeState: runtimeState)
+    }
+
+    func outerGaps(windowCount: Int, display: DisplaySnapshot? = nil, context: OuterGapsContext? = nil) -> Insets {
+        let resolved = context ?? makeOuterGapsContext()
+        let config = resolved.config
+        let railSettings = resolved.railSettings
         let override = display.flatMap { display in
             config.tiling.displayOverrides.first { override in
                 override.displayID == display.id.rawValue || override.displayName == display.name
@@ -2697,7 +2714,7 @@ private extension SnapshotService {
             switch railSettings.layoutMode {
             case "resize":
                 if let display {
-                    let visibleWidth = railRuntimeStateStore.load().visibleWidths[display.id.rawValue]
+                    let visibleWidth = (resolved.railRuntimeState ?? railRuntimeStateStore.load()).visibleWidths[display.id.rawValue]
                     left = min(left, visibleWidth ?? railSettings.edgeHitWidth)
                 }
             default:

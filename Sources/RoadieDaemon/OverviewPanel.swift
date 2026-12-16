@@ -98,6 +98,7 @@ final class OverviewPanel: NSPanel, NSWindowDelegate {
         canvas.stopAnimations()
         EffectAnimator.shared.visibility(self, visible: false, action: .overview) { [weak self] in
             self?.orderOut(nil)
+            self?.setFrame(.zero, display: false)
             self?.releaseCachedImages()
         }
         if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }; escapeMonitor = nil

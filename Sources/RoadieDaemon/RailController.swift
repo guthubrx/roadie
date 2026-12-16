@@ -1542,7 +1542,8 @@ public final class RailController {
             liveFrames: liveFrames,
             displayWidth: config.previewWidth,
             budget: initialThumbnailCaptureBudget,
-            parkedWindowIDs: parkedWindowIDs
+            parkedWindowIDs: parkedWindowIDs,
+            retainDetailed: false
         )
         if Self.isInteractiveRefresh(reason) {
             lastInteractiveRailRefreshAt = Date()

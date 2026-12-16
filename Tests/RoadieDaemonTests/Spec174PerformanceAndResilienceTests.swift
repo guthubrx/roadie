@@ -191,4 +191,129 @@ struct Spec174PerformanceAndResilienceTests {
         store.purgeDetailedCache()
         #expect(store.detailedImage(for: member.windowID) == nil)
     }
+
+    @Test
+    func borderStripLayoutProducesFourNonOverlappingStripsWithMassiveAreaReduction() throws {
+        let expanded = CGRect(x: 100, y: 50, width: 1838, height: 1608)
+        let strips = BorderStripLayout.compute(
+            expanded: expanded,
+            thickness: 4,
+            cornerRadius: 12,
+            hasGroupLabel: false
+        )
+        #expect(strips.count == 4)
+        for i in strips.indices {
+            for j in (i + 1)..<strips.count {
+                #expect(!strips[i].frame.intersects(strips[j].frame))
+            }
+        }
+        let union = strips.reduce(CGRect.null) { $0.union($1.frame) }
+        #expect(union == expanded)
+        let stripArea = strips.reduce(0.0) { $0 + Double($1.frame.width * $1.frame.height) }
+        let fullArea = Double(expanded.width * expanded.height)
+        // Moins de 5 % de la surface initiale (~97 % d'économie mémoire graphique).
+        #expect(stripArea < fullArea * 0.05)
+
+        // Avec pastille de groupe : la bande haute contient intégralement la géométrie de la pastille.
+        let withPill = BorderStripLayout.compute(
+            expanded: expanded,
+            thickness: 4,
+            cornerRadius: 12,
+            hasGroupLabel: true
+        )
+        let topStrip = try #require(withPill.first { $0.hostsGroupPill })
+        let pillGeom = try #require(BorderGroupPill.geometry(
+            bounds: CGRect(origin: .zero, size: expanded.size),
+            thickness: 4,
+            textSize: CGSize(width: 80, height: 14)
+        ))
+        let pillInScreen = pillGeom.pill.offsetBy(dx: expanded.minX, dy: expanded.minY)
+        #expect(topStrip.frame.contains(pillInScreen))
+
+        // Fenêtre minuscule : repli propre sur 1 bande unique.
+        let tiny = CGRect(x: 0, y: 0, width: 60, height: 30)
+        let tinyStrips = BorderStripLayout.compute(expanded: tiny, thickness: 4, cornerRadius: 12, hasGroupLabel: false)
+        #expect(tinyStrips.count == 1)
+        #expect(tinyStrips[0].frame == tiny)
+    }
+
+    @Test
+    func railRuntimeStateStoreCachesReadsAndRefreshesOnMutation() throws {
+        let dir = URL(fileURLWithPath: tempPath("spec174-rail-state"), isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("rail.json").path
+
+        let store = RailRuntimeStateStore(path: path)
+        let displayID = DisplayID(rawValue: "display-1")
+        #expect(store.load().visibleWidths.isEmpty)
+
+        store.setVisibleWidth(148, for: displayID)
+        #expect(store.load().visibleWidths[displayID.rawValue] == 148)
+        #expect(store.load().visibleWidths[displayID.rawValue] == 148)
+
+        let secondStore = RailRuntimeStateStore(path: path)
+        secondStore.setVisibleWidth(12, for: displayID)
+        #expect(store.load().visibleWidths[displayID.rawValue] == 12)
+    }
+
+    @Test
+    @MainActor
+    func tickSchedulerReleaseWithoutGesturePreservesPendingCauseInsteadOfInjectingDrag() {
+        @MainActor final class HarnessState {
+            var now = Date(timeIntervalSince1970: 1_000)
+            var blocked = true
+            var scheduled: [(TimeInterval, @MainActor @Sendable () -> Void)] = []
+            var fired: [String] = []
+        }
+        let state = HarnessState()
+        let scheduler = TickScheduler(
+            tick: { cause in
+                state.fired.append(cause)
+                return MaintenanceTick(commands: 0, applied: 0, clamped: 0, failed: 0)
+            },
+            nextDeadline: { _ in nil },
+            isBlocked: { state.blocked },
+            now: { state.now },
+            schedule: { delay, block in
+                state.scheduled.append((delay, block))
+                return { MainActor.assumeIsolated { state.scheduled.removeAll() } }
+            },
+            events: nil
+        )
+        scheduler.request(cause: "ax:didActivateApplication")
+        #expect(state.fired.isEmpty)
+
+        state.blocked = false
+        scheduler.buttonsReleased(gestureEnded: false)
+        if let next = state.scheduled.last {
+            state.now = state.now.addingTimeInterval(next.0)
+            state.scheduled.removeAll()
+            next.1()
+        }
+        #expect(state.fired == ["ax:didActivateApplication"])
+    }
+
+    @Test
+    func railThumbnailProcessCapturedImageRejectsBlankAndDetachesNonBlankOffMainActor() async throws {
+        func makeSolidImage(r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) throws -> CGImage {
+            let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+            let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            let ctx = try #require(CGContext(
+                data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace, bitmapInfo: info
+            ))
+            let color = try #require(CGColor(colorSpace: colorSpace, components: [r, g, b, a]))
+            ctx.setFillColor(color)
+            ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            return try #require(ctx.makeImage())
+        }
+
+        let black = try makeSolidImage(r: 0, g: 0, b: 0, a: 1)
+        let colored = try makeSolidImage(r: 0.2, g: 0.5, b: 0.9, a: 1)
+        let rejected = await RailThumbnailStore.processCapturedImage(black)
+        let accepted = await RailThumbnailStore.processCapturedImage(colored)
+        #expect(rejected == nil)
+        #expect(accepted?.width == 64)
+        #expect(accepted?.height == 64)
+    }
 }

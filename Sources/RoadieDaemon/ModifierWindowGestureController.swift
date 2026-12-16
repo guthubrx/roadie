@@ -59,6 +59,7 @@ public final class ModifierWindowGestureController {
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        timer.tolerance = 0.25
         refreshTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
 

@@ -1367,6 +1367,10 @@ final class DropPreviewOverlayWindow: NSPanel {
 
     func hide() {
         orderOut(nil)
+        // Libère le tampon Retina WindowServer (~30 Mo sur un grand écran) quand l'aperçu est masqué.
+        if frame != .zero {
+            setFrame(.zero, display: false)
+        }
     }
 }
 
