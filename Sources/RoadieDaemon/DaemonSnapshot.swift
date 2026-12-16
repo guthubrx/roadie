@@ -1118,12 +1118,7 @@ public struct SnapshotService: Sendable {
             self.floatingBundles = Set(config.exclusions.floatingBundles)
             self.sortedRules = config.rules
                 .filter(\.enabled)
-                .sorted { lhs, rhs in
-                    if lhs.priority == rhs.priority {
-                        return lhs.id < rhs.id
-                    }
-                    return lhs.priority > rhs.priority
-                }
+                .sorted(by: WindowRuleMatcher.precedes)
             self.scratchpadWindows = scratchpadWindows
                 ?? (config.tiling.scratchpadEnabled ? ScratchpadStore.protectedWindows() : [:])
         }
@@ -1466,6 +1461,9 @@ public struct ApplyCommand: Equatable, Codable, Sendable {
     /// Garer une fenêtre de stage masquée : position seule, la taille réelle est conservée (SPEC-062).
     public var preservesSize: Bool
     public var positionsBeforeResizing: Bool
+    // Contexte de la passe en mémoire uniquement, conservé par le lot animé.
+    var trigger: PlacementObservation.Trigger = .direct
+    var ruleID: String?
 
     public init(window: WindowSnapshot, frame: Rect, preservesSize: Bool = false,
                 positionsBeforeResizing: Bool = false) {
@@ -1611,6 +1609,7 @@ public struct ApplyResultItem: Equatable, Codable, Sendable {
 
     public var windowID: WindowID
     public var status: Status
+    public var failureReason: String?
     public var requested: Rect
     public var actual: Rect?
 
@@ -2432,20 +2431,24 @@ public extension SnapshotService {
             return false
         }
         let updates = commands.map { command in
-            WindowFrameUpdate(window: command.window, frame: command.frame.cgRect, preservesSize: command.preservesSize,
+            var update = WindowFrameUpdate(window: command.window, frame: command.frame.cgRect, preservesSize: command.preservesSize,
                               positionsBeforeResizing: command.positionsBeforeResizing || immediateWindowIDs.contains(command.window.id),
                               isIntermediateAnimationFrame: intermediate)
+            update.trigger = command.trigger
+            update.ruleID = command.ruleID
+            return update
         }
+        let attemptStarted = Date()
         let actualFrames = updates.isEmpty ? [:] : frameWriter.setFrames(updates, generation: generation, isCurrent: isCurrent)
 
         for command in commands {
             guard let rawActual = actualFrames[command.window.id], let actual = rawActual else {
-                items.append(ApplyResultItem(
-                    windowID: command.window.id,
-                    status: .failed,
-                    requested: command.frame,
-                    actual: nil
-                ))
+                var item = ApplyResultItem(windowID: command.window.id, status: .failed, requested: command.frame, actual: nil)
+                if let observation = lastPlacement(for: command.window), observation.date >= attemptStarted,
+                   observation.generation == generation, observation.requested == command.frame.cgRect {
+                    item.failureReason = observation.failure?.rawValue
+                }
+                items.append(item)
                 continue
             }
             let requested = command.frame.cgRect
@@ -2475,6 +2478,10 @@ public extension SnapshotService {
             failed: failed,
             items: items
         )
+    }
+
+    func lastPlacement(for window: WindowSnapshot) -> PlacementObservation? {
+        frameRegistry.lastPlacement(for: window)
     }
 
     func focus(_ window: WindowSnapshot) -> Bool {

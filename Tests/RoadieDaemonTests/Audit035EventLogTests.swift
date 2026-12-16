@@ -1,8 +1,61 @@
 import Foundation
 import Testing
+import RoadieCore
 import RoadieDaemon
 
 struct Audit035EventLogTests {
+    @Test func privateTitlesAndSafeExportAcrossRotation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("events")
+        let log = EventLog(path: file.path, asyncBatching: false)
+        try """
+        {"type":"application.launched","timestamp":"2026-01-01T00:00:00Z","details":{"title":"privé","path":"local"}}
+
+        """.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        try log.protectExistingFiles()
+        let export = try #require(log.redactedTail(limit: 1).first)
+        #expect(export.contains("application.launched"))
+        #expect(!export.contains("privé") && !export.contains("local"))
+        log.rotateIfNeeded(maxBytes: 1)
+        log.append(RoadieEvent(type: "window.focus", details: ["title": "privé", "windowTitle": "privé",
+            "titles": "privé", "title_regex": "privé", "message": "privé"]))
+        log.append(RoadieEventEnvelope(id: "test", type: "rule.matched", cause: .rule,
+            payload: ["title": .string("privé"), "items": .array([.object(["window_title": .string("privé"), "message": .string("privé")])])]))
+        log.append(RoadieEvent(type: "zone.go", details: ["message": "zone: privé", "changed": "true"]))
+        let lines = log.tail(limit: 3)
+        #expect(lines.count == 3)
+        #expect(!lines.joined().contains("privé"))
+        #expect(lines.last?.contains("changed") == true)
+        for path in [file.path, file.path + ".1"] {
+            let permissions = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber
+            #expect(permissions?.intValue == 0o600)
+        }
+    }
+
+    @Test func unsafeLogDoesNotPreventProtectionOfBackups() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("events")
+        let backup = directory.appendingPathComponent("events.1")
+        let other = directory.appendingPathComponent("other")
+        for entry in [backup, other] {
+            try "original".write(to: entry, atomically: true, encoding: .utf8)
+            try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: entry.path)
+        }
+        try manager.createSymbolicLink(at: file, withDestinationURL: other)
+        let log = EventLog(path: file.path, asyncBatching: false)
+        #expect(throws: (any Error).self) { try log.protectExistingFiles() }
+        log.append(RoadieEvent(type: "zone.go", details: ["message": "privé"]))
+        #expect(try String(contentsOf: other, encoding: .utf8) == "original")
+        #expect(try manager.attributesOfItem(atPath: other.path)[.posixPermissions] as? Int == 0o644)
+        #expect(try manager.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int == 0o600)
+    }
+
     @Test
     func tailPreservesLongLinesAndTrailingNewlineVariants() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

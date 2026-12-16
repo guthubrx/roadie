@@ -215,6 +215,7 @@ struct WindowRuleMaintainerTests {
         #expect(events.contains("\"type\":\"rule.failed\""))
         #expect(events.contains("\"path\":\"rules[0].match.title_regex\""))
         #expect(events.contains("\"message\":\"invalid regex"))
+        #expect(!events.contains("[unterminated"))
     }
 
     @Test

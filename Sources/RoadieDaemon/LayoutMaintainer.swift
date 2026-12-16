@@ -724,7 +724,19 @@ public final class LayoutMaintainer {
         restorativeIDs.formUnion(hiddenSiblings.map(\.window.id))
         restorativeIDs.formUnion(restoredPins.map(\.window.id))
         restorativeIDs.formUnion(reanchoredZoomed.map(\.window.id))
-        let writable = plan.entries.compactMap { command, priority -> ApplyCommand? in
+        let rulesByWindow = Dictionary(rulePlacements.map { ($0.window.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let writable = plan.entries.compactMap { original, priority -> ApplyCommand? in
+            var command = original
+            switch priority {
+            case .hide: command.trigger = .parking
+            case .pin: command.trigger = .pin
+            case .zoom: command.trigger = .zoom
+            case .layout: command.trigger = cause.contains("ax_ready_retry") ? .retry : .layout
+            }
+            if let placement = rulesByWindow[command.window.id],
+               command.window.matchesOwner(bundleID: placement.window.bundleID, pid: placement.window.pid) {
+                command.ruleID = placement.ruleID
+            }
             guard !defersFailedDrift(command.window, now: tickNow) else { return nil }
             guard failedFrames[command.window.id.rawValue]?.matches(command: command) != true else { return nil }
             if restorativeIDs.contains(command.window.id), let failed = failedRestorations[command.window.id],
@@ -1117,8 +1129,9 @@ public final class LayoutMaintainer {
         let nonTreeResult = ApplyResult.filtering(firstResult) { isRepairable($0.windowID) }
         let directResult = ApplyResult.filtering(firstResult) { !isRepairable($0.windowID) }
         var result = stabilizeClampedPositions(nonTreeResult, from: nonTreeCommands, in: snapshot)
-        let repairPlan = clampedSiblingRepairPlan(from: result, in: snapshot)
+        var repairPlan = clampedSiblingRepairPlan(from: result, in: snapshot)
         if !repairPlan.commands.isEmpty {
+            for index in repairPlan.commands.indices { repairPlan.commands[index].trigger = .repair }
             let repairResult = stabilizeClampedPositions(service.apply(repairPlan, generation: PlacementGeneration.outsideBudget), from: repairPlan, in: snapshot)
             result = result.merged(with: repairResult)
             var details = [
@@ -2855,6 +2868,7 @@ public final class LayoutMaintainer {
     /// d'un placement ponctuel silencieux (`--no-follow`).
     private struct RulePlacement {
         var window: WindowSnapshot
+        var ruleID: String?
         var follow: Bool
         var restorePreviousFocusWindowID: WindowID? = nil
     }
@@ -3064,7 +3078,7 @@ public final class LayoutMaintainer {
                 reason: "placed",
                 restoreFocusWindowID: restoreID
             )
-            return .placed(RulePlacement(window: entry.window, follow: rule.follow, restorePreviousFocusWindowID: restoreID))
+            return .placed(RulePlacement(window: entry.window, ruleID: rule.id, follow: rule.follow, restorePreviousFocusWindowID: restoreID))
         }
     }
 
@@ -3242,7 +3256,8 @@ public final class LayoutMaintainer {
                 cause: .system,
                 payload: [
                     "path": .string(item.path),
-                    "message": .string(item.message)
+                    // Conserver le motif de refus sans recopier la valeur configurée.
+                    "message": .string(item.message.components(separatedBy: " '")[0])
                 ]
             ))
         }
@@ -3493,7 +3508,7 @@ public final class LayoutMaintainer {
             reason: "placed",
             extra: extraPayload
         )
-        return .placed(RulePlacement(window: entry.window, follow: destination.follow, restorePreviousFocusWindowID: restoreID))
+        return .placed(RulePlacement(window: entry.window, ruleID: application.matchedRuleID, follow: destination.follow, restorePreviousFocusWindowID: restoreID))
     }
 
     /// Fenêtre déplacée à la main sur un autre écran : adoptée par la stage active de cet écran,
@@ -4014,7 +4029,7 @@ public final class LayoutMaintainer {
                     details["axNativeFullscreenReading"] = entry.nativeFullscreenReading.map { String($0) } ?? "unknown"
                     for (phase, code) in entry.axResultCodes ?? [:] { details["ax.\(phase)"] = String(code) }
                 }
-                if details["reason"] == nil { details["reason"] = "ax_window_unavailable_or_quarantined" }
+                details["reason"] = item.failureReason ?? details["reason"] ?? "unknown"
                 events.append(RoadieEvent(type: "layout_failed", details: details))
             case .applied:
                 break

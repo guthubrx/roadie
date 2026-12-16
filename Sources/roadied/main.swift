@@ -174,6 +174,8 @@ private func runComponent(_ name: String, lockName: String? = nil, start: () -> 
 /// réécrit qu'en cas de changement (permission, config) ou de battement dû (30 s).
 @MainActor
 func startDaemonStatusPublisher(mode: String) {
+    do { try EventLog().protectExistingFiles() }
+    catch { fputs("roadied: cannot restrict event log permissions\n", stderr) }
     let publisher = DaemonStatusPublisher(mode: mode)
     publisher.publish()
     daemonStatusPublisher = publisher

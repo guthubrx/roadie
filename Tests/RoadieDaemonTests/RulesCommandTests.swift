@@ -6,6 +6,45 @@ import RoadieDaemon
 
 @Suite
 struct RulesCommandTests {
+
+    @Test(arguments: [true, false])
+    func onlyWinningRuleContributesActions(stop: Bool) throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("regles-\(UUID().uuidString).toml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try """
+        [[rules]]
+        id = "first"
+        priority = 10
+        stop_processing = \(stop)
+        [rules.match]
+        app = "App"
+        [rules.action]
+        floating = true
+        [[rules]]
+        id = "second"
+        priority = 1
+        [rules.match]
+        app = "App"
+        [rules.action]
+        assign_stage = "autre"
+        """.write(to: url, atomically: true, encoding: .utf8)
+        let service = RulesCommandService(configPath: url.path)
+        let w = powerWindow(1, x: 100)
+        let engine = WindowRuleEngine(rules: try service.list())
+        let actual = engine.evaluate(window: w)
+        let shown = try service.explain(window: w)
+        #expect(actual.floating == true)
+        #expect(actual.assignStage == nil)
+        #expect(shown.matchedRuleID == actual.matchedRuleID)
+        #expect(shown.evaluations.count == actual.evaluations.count)
+        #expect(shown.notEvaluated == (stop ? ["second"] : nil))
+        #expect(TextFormatter.ruleExplanation(shown).contains("second"))
+        #expect(!TextFormatter.ruleExplanation(shown).contains("assign_stage"))
+        #expect(shown.evaluations.filter { !$0.actionsApplied.isEmpty }.map(\.ruleId) == ["first"])
+        #expect(actual.evaluations.filter { !$0.actionsApplied.isEmpty }.map(\.ruleId) == ["first"])
+    }
+
+
     @Test
     func rulesValidateAcceptsFixture() throws {
         let service = RulesCommandService(configPath: try fixturePath())

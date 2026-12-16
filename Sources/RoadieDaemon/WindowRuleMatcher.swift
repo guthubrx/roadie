@@ -31,6 +31,10 @@ public struct WindowRuleMatchContext: Equatable, Sendable {
 }
 
 public enum WindowRuleMatcher {
+    static func precedes(_ lhs: WindowRule, _ rhs: WindowRule) -> Bool {
+        lhs.priority == rhs.priority ? lhs.id < rhs.id : lhs.priority > rhs.priority
+    }
+
     public static func matches(
         rule: WindowRule,
         window: WindowSnapshot,
@@ -70,12 +74,7 @@ public enum WindowRuleMatcher {
     ) -> WindowRule? {
         let sorted = rules
             .filter(\.enabled)
-            .sorted { lhs, rhs in
-                if lhs.priority == rhs.priority {
-                    return lhs.id < rhs.id
-                }
-                return lhs.priority > rhs.priority
-            }
+            .sorted(by: WindowRuleMatcher.precedes)
         return firstMatch(sortedRules: sorted, window: window, context: context)
     }
 

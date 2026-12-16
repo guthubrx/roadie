@@ -5,6 +5,7 @@ import RoadieCore
 public struct RuleExplanation: Equatable, Codable, Sendable {
     public var matchedRuleID: String?
     public var evaluations: [RuleEvaluation]
+    public var notEvaluated: [String]?
 
     public init(matchedRuleID: String?, evaluations: [RuleEvaluation]) {
         self.matchedRuleID = matchedRuleID
@@ -38,33 +39,15 @@ public struct RulesCommandService: Sendable {
 
     public func list() throws -> [WindowRule] {
         try RoadieConfigLoader.load(from: configPath).rules
-            .sorted { lhs, rhs in
-                if lhs.priority == rhs.priority {
-                    return lhs.id < rhs.id
-                }
-                return lhs.priority > rhs.priority
-            }
+            .sorted(by: WindowRuleMatcher.precedes)
     }
 
     public func explain(window: WindowSnapshot, context: WindowRuleMatchContext = WindowRuleMatchContext()) throws -> RuleExplanation {
-        let rules = try list()
-        var matchedRuleID: String?
-        var evaluations: [RuleEvaluation] = []
-
-        for rule in rules {
-            let matched = WindowRuleMatcher.matches(rule: rule, window: window, context: context)
-            if matched, matchedRuleID == nil {
-                matchedRuleID = rule.id
-            }
-            evaluations.append(RuleEvaluation(
-                ruleId: rule.id,
-                windowId: String(window.id.rawValue),
-                matched: matched,
-                actionsApplied: matched ? rule.action.names : [],
-                reason: matched ? "matched" : "criteria did not match"
-            ))
-        }
-
-        return RuleExplanation(matchedRuleID: matchedRuleID, evaluations: evaluations)
+        let rules = try list().filter(\.enabled)
+        let decision = WindowRuleEngine.decision(sortedRules: rules, window: window, context: context)
+        var explanation = RuleExplanation(matchedRuleID: decision.matchedRuleID, evaluations: decision.evaluations)
+        let remaining = rules.dropFirst(decision.evaluations.count)
+        if !remaining.isEmpty { explanation.notEvaluated = remaining.map(\.id) }
+        return explanation
     }
 }

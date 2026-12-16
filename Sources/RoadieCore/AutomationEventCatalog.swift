@@ -19,6 +19,8 @@ public struct AutomationEventCatalog: Equatable, Sendable {
     }
 
     public static let minimumEventTypes: [String] = [
+        "command.config_reload", "command.stage", "command.desktop", "command.query", "command.other",
+        "switcher.exclusion_failed",
         "application.launched",
         "application.terminated",
         "application.activated",
@@ -114,6 +116,7 @@ public struct AutomationEventCatalog: Equatable, Sendable {
 
     /// Événements de placement de la SPEC-017 (contrat `layout-events.md`). Noms plats, comme `layout_apply`.
     public static let layoutEventTypes: [String] = [
+        "layout_apply", "layout_failed", "layout_clamped",
         "layout_echo_ignored",
         "layout_app_response_accepted",
         "layout_external_change_reverted",

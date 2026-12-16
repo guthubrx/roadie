@@ -51,12 +51,7 @@ public final class WindowRuleEngine {
     public let validationErrors: [ConfigValidationItem]
 
     public init(rules: [WindowRule]) {
-        self.rules = rules.sorted { lhs, rhs in
-            if lhs.priority == rhs.priority {
-                return lhs.id < rhs.id
-            }
-            return lhs.priority > rhs.priority
-        }
+        self.rules = rules.sorted(by: WindowRuleMatcher.precedes)
         self.validationErrors = WindowRuleValidator.validate(rules)
     }
 
@@ -64,6 +59,16 @@ public final class WindowRuleEngine {
         window: WindowSnapshot,
         context: WindowRuleMatchContext = WindowRuleMatchContext()
     ) -> WindowRuleApplication {
+        let application = Self.decision(sortedRules: rules, window: window, context: context)
+        if let scratchpad = application.scratchpad {
+            scratchpadMarkers[window.id] = scratchpad
+        }
+        return application
+    }
+
+    /// Choix pur partagé avec le diagnostic. Les marqueurs ne changent que lors de l'exécution.
+    static func decision(sortedRules: [WindowRule], window: WindowSnapshot,
+                         context: WindowRuleMatchContext) -> WindowRuleApplication {
         var evaluations: [RuleEvaluation] = []
         var application = WindowRuleApplication(
             windowID: window.id,
@@ -71,18 +76,19 @@ public final class WindowRuleEngine {
             evaluations: []
         )
 
-        for rule in rules where rule.enabled {
+        for rule in sortedRules where rule.enabled {
             let matched = WindowRuleMatcher.matches(rule: rule, window: window, context: context)
+            let selected = matched && application.matchedRuleID == nil
             evaluations.append(RuleEvaluation(
                 ruleId: rule.id,
                 windowId: String(window.id.rawValue),
                 matched: matched,
-                actionsApplied: matched ? rule.action.names : [],
-                reason: matched ? "matched" : "criteria did not match"
+                actionsApplied: selected ? rule.action.names : [],
+                reason: selected ? "selected" : (matched ? "lower priority" : "criteria did not match")
             ))
             guard matched else { continue }
 
-            if application.matchedRuleID == nil {
+            if selected {
                 application = application.applying(rule.action, ruleID: rule.id)
             }
             if rule.stopProcessing {
@@ -91,9 +97,6 @@ public final class WindowRuleEngine {
         }
 
         application.evaluations = evaluations
-        if let scratchpad = application.scratchpad {
-            scratchpadMarkers[window.id] = scratchpad
-        }
         return application
     }
 

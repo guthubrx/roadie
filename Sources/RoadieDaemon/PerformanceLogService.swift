@@ -25,6 +25,8 @@ public struct PerformanceSummaryRow: Codable, Equatable, Sendable {
     public var count: Int
     public var firstSeen: Date?
     public var lastSeen: Date?
+    public var maxWaitMs: Double?
+    public var maxExecutionMs: Double?
 }
 
 public struct PerformanceSummaryReport: Codable, Equatable, Sendable {
@@ -50,16 +52,38 @@ public struct PerformanceLogService: Sendable {
         self.thresholdsValue = thresholds
     }
 
+    /// Jamais d'argument libre dans le journal. Regrouper uniquement les parcours utiles.
+    func recordCommand(_ argv: [String], waitNs: UInt64, executionNs: UInt64) {
+        let type: String
+        switch argv.first {
+        case "config" where argv.dropFirst().first == "reload": type = "command.config_reload"
+        case "stage": type = "command.stage"
+        case "desktop": type = "command.desktop"
+        case "query": type = "command.query"
+        default: type = "command.other"
+        }
+        eventLog.append(RoadieEventEnvelope(id: UUID().uuidString, type: type, cause: .command,
+            payload: ["wait_us": .int(Int(waitNs / 1_000)), "execution_us": .int(Int(executionNs / 1_000))]))
+    }
+
     public func summary(limit: Int = 500) -> PerformanceSummaryReport {
         let events = eventLog.envelopes(limit: max(1, limit)).filter(Self.isInteractionEvent)
         let grouped = Dictionary(grouping: events, by: \.type)
         let rows = grouped.map { type, events in
             let dates = events.map(\.timestamp).sorted()
+            func maxMs(_ key: String) -> Double? {
+                events.compactMap { event -> Double? in
+                    guard case .int(let us) = event.payload[key] else { return nil }
+                    return Double(us) / 1_000
+                }.max()
+            }
             return PerformanceSummaryRow(
                 eventType: type,
                 count: events.count,
                 firstSeen: dates.first,
-                lastSeen: dates.last
+                lastSeen: dates.last,
+                maxWaitMs: maxMs("wait_us"),
+                maxExecutionMs: maxMs("execution_us")
             )
         }
         .sorted { lhs, rhs in

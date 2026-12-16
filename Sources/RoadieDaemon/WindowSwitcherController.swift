@@ -130,7 +130,7 @@ private final class WindowSwitcherSession {
     var thumbnailVersion = -1
     var loadTask: Task<Void, Never>?
     var loadRevision = 0
-    var actionFailed = false
+    var actionError: String?
     var timer: Timer?
     var outsideMonitor: Any?
     var localClickMonitor: Any?
@@ -529,13 +529,13 @@ public final class WindowSwitcherController {
                 displayWidth: max(session.appearance.thumbnailWidth, panel.thumbnailDisplayWidth), budget: 6
             )
         }
-        if session.actionFailed { panel.showActionError() }
+        if let error = session.actionError { panel.showActionError(error) }
         if session.acquisitionUnavailable { panel.showAcquisitionError() }
     }
 
     private func queryChanged(_ query: String) {
         guard let session, session.model != nil else { return }
-        session.actionFailed = false
+        session.actionError = nil
         session.state.searchChanged(isEmpty: query.isEmpty && session.panel?.isSearchEditing != true)
         session.model?.search(query)
         refresh(session)
@@ -546,7 +546,7 @@ public final class WindowSwitcherController {
         session.shiftTap.noteStep()
         guard session.state.step(backwards: backwards) else { return }
         if session.acquisitionUnavailable { reload(sessionID: session.id); return }
-        session.actionFailed = false
+        session.actionError = nil
         session.model?.next(backwards: backwards)
         guard let model = session.model else { return }
         showZoneHighlight(session)
@@ -570,7 +570,7 @@ public final class WindowSwitcherController {
 
     private func toggleScope(_ scope: String) {
         guard let session, session.model != nil else { return }
-        session.actionFailed = false
+        session.actionError = nil
         session.model?.toggleScopeOverride(scope)
         refresh(session)
     }
@@ -590,12 +590,12 @@ public final class WindowSwitcherController {
         ))
         if result.outcome == .failed { recoverAfterFailure(session) }
         else if closesOnSuccess { close(session) }
-        else { session.actionFailed = false; reload(sessionID: session.id) }
+        else { session.actionError = nil; reload(sessionID: session.id) }
     }
 
     private func recoverAfterFailure(_ session: WindowSwitcherSession) {
         session.state.recoverAfterFailure()
-        session.actionFailed = true
+        session.actionError = WindowSwitcherPanel.actionRefused
         session.panelVisible = false
         presentPanel(session)
         reload(sessionID: session.id)
@@ -665,17 +665,31 @@ public final class WindowSwitcherController {
         }
     }
 
+    private func showRefusal(_ error: String, in session: WindowSwitcherSession) {
+        session.state.recoverAfterFailure()
+        session.actionError = error
+        session.panel?.showActionError(error)
+    }
+
     /// × d'une carte (session 137) : la fenêtre est fermée, ou la zone retirée avec sa photo ; la liste est relue.
     private func dismiss(_ id: WindowID) {
         guard let session, let entry = session.model?.matches.first(where: { $0.id == id }) else { return }
         if let zone = session.zones[id] {
-            guard ZoneHistory.shared.forget(zone.record) else { return }
+            guard ZoneHistory.shared.forget(zone.record) else {
+                showRefusal(WindowSwitcherPanel.removalRefused, in: session)
+                return
+            }
             ZoneThumbnails.shared.remove(zone.record.key)
             events.append(RoadieEvent(type: "zone.dismissed", details: ["app": zone.record.appName]))
         } else {
             let result = switcher.perform(.close, on: entry)
+            guard result.changed, result.outcome != .failed else {
+                showRefusal(WindowSwitcherPanel.actionRefused, in: session)
+                return
+            }
             events.append(RoadieEvent(type: "switcher.dismissed", details: ["window": "\(entry.window.id)", "changed": "\(result.changed)"]))
         }
+        session.actionError = nil
         reload(sessionID: session.id)
     }
 
@@ -684,12 +698,22 @@ public final class WindowSwitcherController {
     private func ban(_ id: WindowID) {
         guard let session, let entry = session.model?.matches.first(where: { $0.id == id }) else { return }
         let bundleID = (session.zones[id]?.window ?? entry).window.bundleID
-        if session.zones[id] != nil {
-            _ = SwitcherExclusions.add(bundleID, to: SwitcherExclusions.clickZones)
-            ZoneHistory.shared.forgetClicks(bundleID: bundleID).forEach(ZoneThumbnails.shared.remove)
+        let zone = session.zones[id] != nil
+        let result = SwitcherExclusions.add(bundleID, to: zone ? SwitcherExclusions.clickZones : SwitcherExclusions.windows)
+        guard result != .rejected else {
+            showRefusal(WindowSwitcherPanel.exclusionRefused, in: session)
+            events.append(RoadieEvent(type: "switcher.exclusion_failed", details: ["kind": zone ? "click_zones" : "windows"]))
+            return
+        }
+        session.actionError = nil
+        if zone {
+            guard let removed = ZoneHistory.shared.forgetClicks(bundleID: bundleID) else {
+                showRefusal(WindowSwitcherPanel.cleanupRefused, in: session)
+                return
+            }
+            removed.forEach(ZoneThumbnails.shared.remove)
         } else {
-            _ = SwitcherExclusions.add(bundleID, to: SwitcherExclusions.windows)
-            session.config.excludedBundles.append(bundleID)
+            if !session.config.excludedBundles.contains(bundleID) { session.config.excludedBundles.append(bundleID) }
             session.model?.configure(profile: session.profile, excludedBundles: session.config.excludedBundles)
         }
         events.append(RoadieEvent(type: "switcher.banned", details: ["bundleID": bundleID, "kind": session.zones[id] == nil ? "windows" : "click_zones"]))

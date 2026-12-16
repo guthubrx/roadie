@@ -390,6 +390,10 @@ public enum TextFormatter {
                 row.firstSeen.map { formatter.string(from: $0) } ?? "-",
                 row.lastSeen.map { formatter.string(from: $0) } ?? "-"
             ].joined(separator: "\t"))
+            if let wait = row.maxWaitMs, let execution = row.maxExecutionMs {
+                lines.append(String(format: tr("  Attente maximale %.3f ms · Traitement maximal %.3f ms",
+                                               "  Maximum wait %.3f ms · Maximum processing %.3f ms"), wait, execution))
+            }
         }
         return lines.joined(separator: "\n")
     }
@@ -430,13 +434,21 @@ public enum TextFormatter {
     }
 
     public static func restoreApply(_ result: RestoreSafetyApplyResult) -> String {
-        [
-            "path=\(result.path)",
-            "attempted=\(result.attempted)",
-            "applied=\(result.applied)",
-            "failed=\(result.failed)",
-            "missing=\(result.missing)"
-        ].joined(separator: "\n")
+        var lines = [
+            tr("Sauvegarde", "Snapshot") + " · " + result.path,
+            tr("Tentatives", "Attempts") + " · \(result.attempted)",
+            tr("Restaurées", "Restored") + " · \(result.applied)"
+        ]
+        if result.failed > 0 { lines.append(tr("Échecs", "Failed") + " · \(result.failed)") }
+        let mismatches = result.identityMismatches ?? 0
+        if result.missing > mismatches {
+            lines.append(tr("Introuvables", "Missing") + " · \(result.missing - mismatches)")
+        }
+        if mismatches > 0 {
+            lines.append(tr("Ignorées car le propriétaire a changé ou l’identité est incertaine",
+                            "Skipped because the owner changed or the identity is uncertain") + " · \(mismatches)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     public static func rules(_ rules: [WindowRule]) -> String {
@@ -455,10 +467,38 @@ public enum TextFormatter {
     }
 
     public static func ruleExplanation(_ explanation: RuleExplanation) -> String {
-        var lines = ["matchedRule=\(explanation.matchedRuleID ?? "-")"]
+        func actionLabel(_ action: String) -> String {
+            switch action {
+            case "manage": tr("Gestion", "Management")
+            case "exclude": tr("Exclusion", "Exclusion")
+            case "assign_desktop": tr("Bureau", "Desktop")
+            case "assign_display": tr("Écran", "Display")
+            case "assign_stage": tr("Stage", "Stage")
+            case "follow": tr("Suivi", "Follow")
+            case "floating": tr("Fenêtre flottante", "Floating window")
+            case "layout": tr("Disposition", "Layout")
+            case "gap_override": tr("Espacement", "Spacing")
+            case "scratchpad": tr("Bloc-notes", "Scratchpad")
+            case "emit_event": tr("Émission d’événement", "Event")
+            case "remember_frame": tr("Mémorisation de la position", "Remember position")
+            default: tr("Autre action", "Other action")
+            }
+        }
+        let none = tr("aucune", "none")
+        var lines = [tr("Règle retenue", "Selected rule") + " · " + (explanation.matchedRuleID ?? none)]
         for evaluation in explanation.evaluations {
-            let actions = evaluation.actionsApplied.isEmpty ? "-" : evaluation.actionsApplied.joined(separator: ",")
-            lines.append("\(evaluation.matched ? "match" : "skip")\t\(evaluation.ruleId)\t\(actions)\t\(evaluation.reason)")
+            let state: String
+            if !evaluation.matched {
+                state = tr("Critères non remplis", "Did not match")
+            } else if evaluation.ruleId == explanation.matchedRuleID {
+                state = tr("Retenue", "Selected")
+            } else {
+                state = tr("Écartée par priorité", "Lower priority")
+            }
+            lines.append(([evaluation.ruleId, state] + evaluation.actionsApplied.map(actionLabel)).joined(separator: " · "))
+        }
+        for id in explanation.notEvaluated ?? [] {
+            lines.append(id + " · " + tr("Non examinée après arrêt", "Not evaluated after stop"))
         }
         return lines.joined(separator: "\n")
     }

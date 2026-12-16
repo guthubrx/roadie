@@ -270,7 +270,7 @@ public final class CLICommandRouter {
         CLICommandSpec(usage: "rail labels show|hide|status"),
         CLICommandSpec(usage: "doctor"),
         CLICommandSpec(usage: "self-test"),
-        CLICommandSpec(usage: "events tail [N]"),
+        CLICommandSpec(usage: "events tail [N] [--redacted]"),
         CLICommandSpec(usage: "events subscribe [--from-now] [--initial-state] [--type TYPE] [--scope SCOPE]"),
         CLICommandSpec(usage: "performance summary|recent|thresholds [--json] [--limit N]"),
         CLICommandSpec(usage: "restore snapshot|status|apply|unhide-all [--yes] [--json]"),
@@ -346,6 +346,10 @@ public final class CLICommandRouter {
             return 64
         }
         out(text)
+        if command == "windows" || command == "query" {
+            out(tr("windows list lit les fenêtres depuis le terminal. query windows interroge le service actif et ses espaces.",
+                   "windows list reads windows locally. query windows uses the running service and its workspaces."))
+        }
         return 0
     }
 
@@ -760,8 +764,11 @@ public final class CLICommandRouter {
                 return usageError()
             }
             if verb == "tail" {
-                let limit = args.dropFirst(2).first.flatMap(Int.init) ?? 20
-                out(EventLog().tail(limit: limit).joined(separator: "\n"))
+                let params = args.dropFirst(2).filter { $0 != "--redacted" }
+                guard params.count <= 1, let limit = Int(params.first ?? "20"), limit > 0 else { return usageError() }
+                let log = EventLog()
+                let lines = args.contains("--redacted") ? log.redactedTail(limit: limit) : log.tail(limit: limit)
+                out(lines.joined(separator: "\n"))
             } else {
                 return try runEventSubscription(Array(args.dropFirst(2)))
             }
@@ -1756,6 +1763,7 @@ public final class CLICommandRouter {
             tr("\(Int(rect.width)) × \(Int(rect.height)) à \(Int(rect.x)),\(Int(rect.y))", "\(Int(rect.width)) × \(Int(rect.height)) at \(Int(rect.x)),\(Int(rect.y))")
         }
         let decision = service.tilingDecision(for: window)
+        let last = service.lastPlacement(for: window)
         let role = window.role ?? "?", subrole = window.subrole ?? "?"
         let first = service.initialFrame(of: window.id).map(size) ?? tr("inconnu", "unknown")
         var lines = [
@@ -1780,6 +1788,41 @@ public final class CLICommandRouter {
         if window.isTileCandidate != decision.tile {
             lines.append(tr("Relevé courant : \(state(window.isTileCandidate)) (dernière lecture lisible gardée)",
                             "Current reading: \(state(window.isTileCandidate)) (last readable reading kept)"))
+        }
+        if let last {
+            let trigger: String = switch last.trigger {
+            case .stage: tr("changement de stage", "stage switch")
+            case .desktop: tr("changement de bureau", "desktop switch")
+            case .display: tr("changement d’écran", "display change")
+            case .layout: tr("disposition", "layout")
+            case .direct: tr("placement direct", "direct placement")
+            case .parking: tr("masquage", "parking")
+            case .restore: tr("restauration", "restore")
+            case .zoom: tr("agrandissement", "zoom")
+            case .pin: tr("épinglage", "pin")
+            case .retry: tr("nouvel essai", "retry")
+            case .repair: tr("réajustement", "repair")
+            }
+            lines.append(tr("Dernière tentative", "Last attempt") + " · " + last.date.formatted() + " · " + trigger)
+            if let rule = last.ruleID { lines.append(tr("Règle de placement", "Placement rule") + " · " + rule) }
+            lines.append(tr("Position demandée", "Requested frame") + " · " + size(Rect(last.requested)))
+            if last.attempts > 1 { lines.append(tr("Tentatives", "Attempts") + " · \(last.attempts)") }
+            if let actual = last.actual {
+                lines.append((actual == last.requested ? tr("Position confirmée", "Confirmed frame")
+                                                       : tr("Position différente", "Different frame")) + " · " + size(Rect(actual)))
+            } else {
+                let reason: String = switch last.failure {
+                case .unavailable: tr("Fenêtre introuvable", "Window unavailable")
+                case .quarantined: tr("Application temporairement mise à l’écart", "Application temporarily paused")
+                case .fullscreen: tr("Plein écran géré par macOS", "macOS fullscreen")
+                case .budget: tr("Limite de tentatives atteinte", "Attempt limit reached")
+                case .write: tr("Écriture ou relecture impossible", "Write or readback failed")
+                default: tr("Cause inconnue", "Unknown cause")
+                }
+                lines.append(tr("Position non confirmée", "Unconfirmed frame") + " · " + reason)
+            }
+        } else {
+            lines.append(tr("Aucune tentative connue pour cette fenêtre.", "No known attempt for this window."))
         }
         out(lines.joined(separator: "\n"))
         return 0

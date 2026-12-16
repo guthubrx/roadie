@@ -177,9 +177,13 @@ public final class CommandSocketServer: @unchecked Sendable {
                 return
             }
             let router = self.router
-            let result = DispatchQueue.main.sync {
-                MainActor.assumeIsolated { router.run(argv) }
+            let queued = DispatchTime.now().uptimeNanoseconds
+            let (result, start, end) = DispatchQueue.main.sync {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = MainActor.assumeIsolated { router.run(argv) }
+                return (result, start, DispatchTime.now().uptimeNanoseconds)
             }
+            PerformanceLogService().recordCommand(argv, waitNs: start - queued, executionNs: end - start)
             let response = CommandSocketResponse(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
             writeResponse(response, to: client)
             close(client)

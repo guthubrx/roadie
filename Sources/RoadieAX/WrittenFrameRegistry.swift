@@ -39,6 +39,32 @@ public struct WrittenFrame: Sendable, Equatable {
     }
 }
 
+/// Dernier résultat final, indépendant du budget d'écritures et des échos intermédiaires.
+public struct PlacementObservation: Sendable {
+    public enum Trigger: Sendable {
+        case direct, stage, desktop, display, layout, restore, parking, zoom, pin, retry, repair
+    }
+    public enum Failure: String, Sendable {
+        case unavailable = "ax_window_unavailable"
+        case quarantined = "ax_app_quarantined"
+        case fullscreen = "native_fullscreen"
+        case write = "ax_write_or_readback_failed"
+        case budget = "placement_budget"
+        case unknown = "unknown"
+    }
+
+    let pid: Int32
+    let bundleID: String
+    public let generation: UInt64
+    public let date: Date
+    public let trigger: Trigger
+    public let ruleID: String?
+    public let requested: CGRect
+    public let actual: CGRect?
+    public let failure: Failure?
+    public let attempts: Int
+}
+
 /// Mémoire des frames écrites, partagée par le processus et placée au point unique d'écriture
 /// AX. Elle distingue l'écho de nos placements, la réponse de l'application et le changement
 /// externe. Verrou interne : lue depuis le callback AX et depuis la passe de disposition.
@@ -60,7 +86,44 @@ public final class WrittenFrameRegistry: @unchecked Sendable {
     }
     private var history: [UInt32: [RecentFrame]] = [:]
 
+    private var observations: [UInt32: PlacementObservation] = [:]
+
     public init() {}
+
+    /// Une tentative sans élément AX ne consomme aucun budget mais reste explicable.
+    func observe(_ update: WindowFrameUpdate, generation: UInt64, actual: CGRect?,
+                 failure: PlacementObservation.Failure, at date: Date, isCurrent: @Sendable () -> Bool) {
+        guard !update.isIntermediateAnimationFrame else { return }
+        let window = update.window, id = window.id.rawValue
+        lock.withLock {
+            guard isCurrent() else { return }
+            let previous = observations[id]
+            let retry = previous.flatMap { old -> PlacementObservation? in
+                guard window.matchesOwner(bundleID: old.bundleID, pid: old.pid),
+                      old.failure != nil, old.requested == update.frame,
+                      old.generation == generation || update.trigger == .retry,
+                      (0...10).contains(date.timeIntervalSince(old.date)) else { return nil }
+                return old
+            }
+            if previous == nil, observations.count >= 512,
+               let oldest = observations.min(by: { $0.value.date < $1.value.date })?.key {
+                observations[oldest] = nil
+            }
+            observations[id] = PlacementObservation(
+                pid: window.pid, bundleID: window.bundleID, generation: generation, date: date,
+                trigger: update.trigger, ruleID: update.ruleID ?? retry?.ruleID,
+                requested: update.frame, actual: actual, failure: actual == nil ? failure : nil,
+                attempts: (retry?.attempts ?? 0) + 1)
+        }
+    }
+
+    public func lastPlacement(for window: WindowSnapshot) -> PlacementObservation? {
+        lock.withLock {
+            guard let observation = observations[window.id.rawValue],
+                  window.matchesOwner(bundleID: observation.bundleID, pid: observation.pid) else { return nil }
+            return observation
+        }
+    }
 
     /// Enregistre une écriture. Une nouvelle génération repart à une écriture et efface la frame
     /// acceptée ; la même génération incrémente le compteur. Chaque écriture attend sa propre
@@ -161,6 +224,7 @@ public final class WrittenFrameRegistry: @unchecked Sendable {
 
     public func forget(windowID: UInt32) {
         lock.withLock {
+            observations[windowID] = nil
             entries[windowID] = nil
             history[windowID] = nil
         }

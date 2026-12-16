@@ -6,6 +6,48 @@ import Testing
 
 @MainActor
 struct Spec056PanelRenderingTests {
+    @Test func searchAndExclusionFeedback() throws {
+        let panel = WindowSwitcherPanel(appearance: WindowSwitcherAppearance(config: WindowSwitcherConfig(style: "list", preview: false)))
+        defer { panel.close() }
+        panel.layout(in: CGRect(x: 0, y: 0, width: 1100, height: 760))
+        var sample = powerWindow(42, x: 100, app: "Documents")
+        sample.title = "Compte rendu"
+        sample.pid = -1
+        let entry = WindowSwitcherEntry(window: sample,
+                                        scope: nil, displayName: "Écran principal", desktopName: "Travail", stageName: "Projet")
+        let content = try #require(panel.contentView)
+        func capture(_ state: String) throws {
+            guard let directory = ProcessInfo.processInfo.environment["ROADIE_SWITCHER_RENDER_DIR"] else { return }
+            content.layoutSubtreeIfNeeded()
+            let bitmap = try #require(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let url = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try #require(bitmap.representation(using: .png, properties: [:])).write(to: url.appendingPathComponent(state + ".png"))
+        }
+        panel.render(entries: [], selectedID: nil, query: "facture", images: [:], previewImage: nil,
+                     emptyMessage: "Aucune fenêtre dans ce contexte")
+        func visible(_ text: String, in view: NSView) -> Bool {
+            !view.isHidden && ((view as? NSTextField)?.stringValue == text || view.subviews.contains { visible(text, in: $0) })
+        }
+        #expect(visible("Aucun résultat. Effacez la recherche.", in: content))
+        try capture("recherche")
+        panel.render(entries: [], selectedID: nil, query: "", images: [:], previewImage: nil,
+                     emptyMessage: "Aucune fenêtre dans ce contexte", scopeFilter: "application")
+        #expect(visible("Aucun résultat avec ce filtre.", in: content))
+        try capture("filtre")
+        panel.render(entries: [entry], selectedID: entry.id, query: "", images: [:], previewImage: nil, emptyMessage: "Vide")
+        panel.showActionError(WindowSwitcherPanel.exclusionRefused)
+        #expect(visible(WindowSwitcherPanel.exclusionRefused, in: content))
+        try capture("refus")
+        panel.showActionError(WindowSwitcherPanel.removalRefused)
+        #expect(visible(WindowSwitcherPanel.removalRefused, in: content))
+        try capture("retrait")
+        panel.showActionError(WindowSwitcherPanel.cleanupRefused)
+        #expect(visible(WindowSwitcherPanel.cleanupRefused, in: content))
+        try capture("zones")
+    }
+
     @Test(arguments: ["thumbnails", "icons", "list"])
     func nativePanelKeepsSelectionAndFitsItsScreen(style: String) throws {
         let appearance = WindowSwitcherAppearance(config: WindowSwitcherConfig(style: style, fontSize: 24))

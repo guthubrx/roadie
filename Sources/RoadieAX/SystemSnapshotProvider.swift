@@ -116,6 +116,8 @@ public struct WindowFrameUpdate: Sendable {
     /// tout en conservant la garde fraîche `AXFullScreen` et la relecture groupée du cadre observé.
     /// La frame finale conserve intégralement le contrat de vérification et d'enregistrement Spec043.
     public var isIntermediateAnimationFrame: Bool
+    public var trigger: PlacementObservation.Trigger = .direct
+    public var ruleID: String?
 
     public init(window: WindowSnapshot, frame: CGRect, preservesSize: Bool = false,
                 positionsBeforeResizing: Bool = false, isIntermediateAnimationFrame: Bool = false) {
@@ -154,6 +156,13 @@ public struct WindowSnapshot: Equatable, Codable, Sendable {
     public var frame: Rect
     public var isOnScreen: Bool
     public var isTileCandidate: Bool
+
+    /// Un numéro de fenêtre peut être réutilisé. Les anciens fichiers ne portent pas le PID.
+    public func matchesOwner(bundleID expected: String, pid expectedPID: Int32?) -> Bool {
+        guard !expected.isEmpty, bundleID == expected else { return false }
+        return expectedPID == nil || expectedPID == pid
+    }
+
     /// Sous-role AX (ex: "AXStandardWindow", "AXDialog", "AXFloatingWindow").
     /// nil si AX n'a pas pu repondre (app sandboxee, autorisations manquantes).
     public var subrole: String?
@@ -1843,21 +1852,26 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
         for update in group {
             guard isCurrent() else { break }
             var applied: CGRect?
-            if !writtenFrames.isOverBudget(windowID: update.window.id.rawValue, generation: generation),
-               !registry.isQuarantined(pid),
-               let element = element(pid: pid, id: update.window.id, title: update.window.title,
-                                     frame: update.window.frame, windows: &windows, reserved: reserved) {
+            var failure: PlacementObservation.Failure = .unknown
+            if writtenFrames.isOverBudget(windowID: update.window.id.rawValue, generation: generation) {
+                failure = .budget
+            } else if registry.isQuarantined(pid) {
+                failure = .quarantined
+            } else if let element = element(pid: pid, id: update.window.id, title: update.window.title,
+                                            frame: update.window.frame, windows: &windows, reserved: reserved) {
                 // Le snapshot peut précéder l'entrée en plein écran natif. Un état vrai
                 // relu interdit toute écriture (y compris intermédiaire) et ne consomme pas le budget.
                 let nativeStart = CFAbsoluteTimeGetCurrent()
                 let (nativeError, nativeValue) = io.value(of: "AXFullScreen", on: element)
                 let nativeFullscreen = nativeError == .success ? nativeValue.flatMap(AXReadValue.flag) : nil
+                if nativeFullscreen == true { failure = .fullscreen }
                 if !registry.noteResult(nativeError, pid: pid, elapsed: CFAbsoluteTimeGetCurrent() - nativeStart), nativeFullscreen != true, isCurrent() {
                     if enhancedUI == nil {
                         let app = AXMessaging.application(pid)
                         enhancedUI = (app, disableEnhancedUserInterface(app, pid: pid))
                     }
                     if !registry.isQuarantined(pid) {
+                        failure = .write
                         if update.isIntermediateAnimationFrame {
                             applied = writeIntermediate(update, on: element, pid: pid, isCurrent: isCurrent)
                         } else {
@@ -1873,7 +1887,12 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
                         else { windows?.observations.frames.removeValue(forKey: element) }
                     }
                 }
+                if applied == nil, failure == .unknown, registry.isQuarantined(pid) { failure = .quarantined }
+            } else {
+                failure = registry.isQuarantined(pid) ? .quarantined : .unavailable
             }
+            writtenFrames.observe(update, generation: generation, actual: applied,
+                                  failure: failure, at: now(), isCurrent: isCurrent)
             results.updateValue(applied, forKey: update.window.id)
         }
         return results

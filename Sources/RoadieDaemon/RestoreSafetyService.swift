@@ -6,10 +6,30 @@ import RoadieCore
 
 public struct RestoreSafetyWindow: Codable, Equatable, Sendable {
     public var windowID: UInt32
+    public var pid: Int32? = nil
     public var appName: String
     public var bundleID: String
     public var title: String
     public var frame: Rect
+
+    fileprivate func frame(for window: WindowSnapshot) -> Rect? {
+        guard window.matchesOwner(bundleID: bundleID, pid: pid) else { return nil }
+        // Les instantanés anciens ne permettent pas de vérifier le processus.
+        if pid == nil {
+            guard !appName.isEmpty, appName == window.appName,
+                  !title.isEmpty, title == window.title else { return nil }
+        }
+        return frame
+    }
+}
+
+private extension PersistentStageMember {
+    // Les anciennes stages ont un titre de fenêtre, mais aucun nom d'application.
+    func frame(for window: WindowSnapshot) -> Rect? {
+        guard window.matchesOwner(bundleID: bundleID, pid: pid),
+              pid != nil || (!title.isEmpty && title == window.title) else { return nil }
+        return frame
+    }
 }
 
 public struct RestoreSafetySnapshot: Codable, Equatable, Sendable {
@@ -33,6 +53,7 @@ public struct RestoreSafetyApplyResult: Codable, Equatable, Sendable {
     /// caché ou hors écran, membre introuvable sans preuve de fermeture).
     public var failed: Int
     public var missing: Int
+    public var identityMismatches: Int?
 }
 
 public struct RestoreSafetyRunMarker: Codable, Equatable, Sendable {
@@ -97,13 +118,15 @@ public struct RestoreSafetyService {
             .compactMap { entry -> RestoreSafetyWindow? in
                 var frame = entry.window.frame
                 if HiddenWindowPlacement.isHidden(frame.cgRect, in: snapshot.displays) {
-                    guard let visible = memberFrames[entry.window.id.rawValue] ?? previousFrames[entry.window.id.rawValue] else {
+                    guard let visible = memberFrames[entry.window.id.rawValue]?.frame(for: entry.window)
+                        ?? previousFrames[entry.window.id.rawValue]?.frame(for: entry.window) else {
                         return nil
                     }
                     frame = visible
                 }
                 return RestoreSafetyWindow(
                     windowID: entry.window.id.rawValue,
+                    pid: entry.window.pid,
                     appName: entry.window.appName,
                     bundleID: entry.window.bundleID,
                     title: entry.window.title,
@@ -161,8 +184,13 @@ public struct RestoreSafetyService {
         let displays = current.displays
         let state = service.effectiveStageStore.state()
         let memberFrames = Self.visibleMemberFrames(state, displays: displays)
+        let liveByID = Dictionary(current.windows.map { ($0.window.id.rawValue, $0.window) }, uniquingKeysWith: { first, _ in first })
+        func stillOwnsWindow(_ member: PersistentStageMember) -> Bool {
+            guard let live = liveByID[member.windowID.rawValue] else { return true }
+            return member.frame(for: live) != nil
+        }
         let managedInactiveIDs: Set<UInt32> = skipManagedInactiveStages
-            ? Set(Self.hiddenStageMembers(state).map { $0.windowID.rawValue })
+            ? Set(Self.hiddenStageMembers(state).filter(stillOwnsWindow).map { $0.windowID.rawValue })
             : []
         var saved: RestoreSafetySnapshot?
         if case .loaded(let loaded) = loadSnapshotResult() { saved = loaded }
@@ -171,7 +199,7 @@ public struct RestoreSafetyService {
         var targets: [WindowSnapshot] = []
         var targetIDs = Set<UInt32>()
         let nativeMemberIDs = Set(state.scopes.flatMap(\.stages).flatMap(\.members)
-            .filter { $0.presentationState == .nativeFullscreen }.map { $0.windowID.rawValue })
+            .filter { $0.presentationState == .nativeFullscreen && stillOwnsWindow($0) }.map { $0.windowID.rawValue })
         var skippedNativeIDs = Set<UInt32>()
         func addTarget(_ window: WindowSnapshot) {
             guard !managedInactiveIDs.contains(window.id.rawValue) else { return }
@@ -183,7 +211,6 @@ public struct RestoreSafetyService {
             }
             if targetIDs.insert(window.id.rawValue).inserted { targets.append(window) }
         }
-        let liveByID = Dictionary(current.windows.map { ($0.window.id.rawValue, $0.window) }, uniquingKeysWith: { first, _ in first })
         for entry in current.windows {
             let frame = entry.window.frame.cgRect
             let center = CGPoint(x: frame.midX, y: frame.midY)
@@ -210,6 +237,10 @@ public struct RestoreSafetyService {
                     continue
                 }
                 if let live = liveByID[member.windowID.rawValue] {
+                    guard member.frame(for: live) != nil else {
+                        staleIDs.insert(member.windowID.rawValue)
+                        continue
+                    }
                     if !Self.isVisible(live.frame, displays: displays) { addTarget(live) }
                 } else if nativeMemberIDs.contains(member.windowID.rawValue) {
                     skippedNativeIDs.insert(member.windowID.rawValue)
@@ -238,9 +269,12 @@ public struct RestoreSafetyService {
 
         var unknown = 0
         let commands = targets.map { window -> ApplyCommand in
-            let known = memberFrames[window.id.rawValue] ?? savedFrames[window.id.rawValue]
+            let known = memberFrames[window.id.rawValue]?.frame(for: window)
+                ?? savedFrames[window.id.rawValue]?.frame(for: window)
             if known == nil { unknown += 1 }
-            return ApplyCommand(window: window, frame: Self.onScreen(known ?? window.frame, displays: displays))
+            var command = ApplyCommand(window: window, frame: Self.onScreen(known ?? window.frame, displays: displays))
+            command.trigger = .restore
+            return command
         }
         let result = service.apply(ApplyPlan(commands: commands), generation: generation)
         // Un cadre ajusté par l'application compte comme succès s'il est visible, sinon échec.
@@ -444,10 +478,19 @@ public struct RestoreSafetyService {
         let generation = PlacementGeneration.shared.next()
         let restore = try loadSnapshot()
         let current = service.snapshot()
-        let windowsByID = Dictionary(current.windows.map { ($0.window.id.rawValue, $0.window) }, uniquingKeysWith: { first, _ in first })
+        let windowsByID = Dictionary(grouping: current.windows, by: { $0.window.id.rawValue })
+        let savedByID = Dictionary(grouping: restore.windows, by: \.windowID)
+        var mismatches = 0
         let commands = restore.windows.compactMap { item -> ApplyCommand? in
-            guard let window = windowsByID[item.windowID] else { return nil }
-            return ApplyCommand(window: window, frame: Self.onScreen(item.frame, displays: current.displays))
+            guard let matches = windowsByID[item.windowID] else { return nil }
+            guard savedByID[item.windowID]?.count == 1, matches.count == 1, let window = matches.first?.window,
+                  let frame = item.frame(for: window) else {
+                mismatches += 1
+                return nil
+            }
+            var command = ApplyCommand(window: window, frame: Self.onScreen(frame, displays: current.displays))
+            command.trigger = .restore
+            return command
         }
         eventLog.append(RoadieEventEnvelope(
             id: "restore_\(UUID().uuidString)",
@@ -463,7 +506,8 @@ public struct RestoreSafetyService {
             attempted: result.attempted,
             applied: result.applied,
             failed: result.failed,
-            missing: restore.windows.count - commands.count
+            missing: restore.windows.count - commands.count,
+            identityMismatches: mismatches
         )
         eventLog.append(RoadieEventEnvelope(
             id: "restore_\(UUID().uuidString)",
@@ -491,6 +535,7 @@ public struct RestoreSafetyService {
         let sortedPrevious = previous.sorted { $0.windowID < $1.windowID }
         return zip(sortedPrevious, sortedCurrent).allSatisfy { lhs, rhs in
             lhs.windowID == rhs.windowID
+                && lhs.pid == rhs.pid
                 && lhs.appName == rhs.appName
                 && lhs.bundleID == rhs.bundleID
                 && lhs.frame == rhs.frame
@@ -499,13 +544,13 @@ public struct RestoreSafetyService {
 
     /// Dernière frame visible de chaque membre de stage (toutes stages confondues). Une frame
     /// masquée ou hors de tout écran présent (écran disparu) n'en est pas une. O(m).
-    static func visibleMemberFrames(_ state: PersistentStageState, displays: [DisplaySnapshot]) -> [UInt32: Rect] {
-        var frames: [UInt32: Rect] = [:]
+    static func visibleMemberFrames(_ state: PersistentStageState, displays: [DisplaySnapshot]) -> [UInt32: PersistentStageMember] {
+        var frames: [UInt32: PersistentStageMember] = [:]
         for scope in state.scopes {
             for stage in scope.stages {
                 for member in stage.members where frames[member.windowID.rawValue] == nil {
                     guard isVisible(member.frame, displays: displays) else { continue }
-                    frames[member.windowID.rawValue] = member.frame
+                    frames[member.windowID.rawValue] = member
                 }
             }
         }
@@ -531,11 +576,11 @@ public struct RestoreSafetyService {
             && displays.contains { $0.visibleFrame.cgRect.contains(center) }
     }
 
-    private static func visibleFrames(of snapshot: RestoreSafetySnapshot?, displays: [DisplaySnapshot]) -> [UInt32: Rect] {
-        var frames: [UInt32: Rect] = [:]
+    private static func visibleFrames(of snapshot: RestoreSafetySnapshot?, displays: [DisplaySnapshot]) -> [UInt32: RestoreSafetyWindow] {
+        var frames: [UInt32: RestoreSafetyWindow] = [:]
         for window in snapshot?.windows ?? [] where frames[window.windowID] == nil {
             guard isVisible(window.frame, displays: displays) else { continue }
-            frames[window.windowID] = window.frame
+            frames[window.windowID] = window
         }
         return frames
     }

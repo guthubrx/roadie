@@ -135,6 +135,41 @@ private struct WriterFixture {
 
 @Suite
 struct AXWindowFrameWriterTests {
+    @Test func placementExplainsRetryWithoutSharingAcrossOwners() throws {
+        let f = WriterFixture()
+        let w = window(1, pid: 50)
+        let target = CGRect(x: 200, y: 40, width: 500, height: 300)
+        let writer = f.writer
+        var update = WindowFrameUpdate(window: w, frame: target)
+        update.trigger = .stage
+        update.ruleID = "documents"
+        #expect(f.frames.lastPlacement(for: w) == nil)
+        _ = writer.setFrames([update], generation: 1)
+        let failed = try #require(f.frames.lastPlacement(for: w))
+        #expect(failed.failure == .unavailable)
+        #expect(failed.trigger == .stage)
+        #expect(failed.actual == nil)
+        f.io.windows[50] = index(pid: 50, ids: [1])
+        f.io.readBack = target
+        update.trigger = .retry
+        update.ruleID = nil
+        _ = writer.setFrames([update], generation: 2)
+        let last = try #require(f.frames.lastPlacement(for: w))
+        #expect(last.attempts == 2)
+        #expect(last.actual == target)
+        #expect(last.ruleID == "documents")
+        #expect(last.failure == nil)
+        #expect(f.frames.lastPlacement(for: window(1, pid: 51)) == nil)
+        update.isIntermediateAnimationFrame = true
+        _ = writer.setFrames([update], generation: 3)
+        #expect(f.frames.lastPlacement(for: w)?.generation == 2)
+        update.isIntermediateAnimationFrame = false
+        _ = writer.setFrames([update], generation: 4, isCurrent: { false })
+        #expect(f.frames.lastPlacement(for: w)?.generation == 2)
+        f.frames.forget(windowID: 1)
+        #expect(f.frames.lastPlacement(for: w) == nil)
+    }
+
     @Test func spec147NewWindowReachesDestinationBeforeAnyResize() {
         let f = WriterFixture()
         f.io.windows[50] = index(pid: 50, ids: [1])

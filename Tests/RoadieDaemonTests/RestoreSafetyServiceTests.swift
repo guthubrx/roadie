@@ -7,8 +7,8 @@ import RoadieDaemon
 
 @Suite
 struct RestoreSafetyServiceTests {
-    @Test
-    func writesStatusAndAppliesManualSnapshot() throws {
+    @Test(arguments: [true, false])
+    func manualRestoreSkipsReusedWindowID(sameApplication: Bool) throws {
         let provider = PowerUserProvider(windows: [powerWindow(1, x: 100)])
         let writer = PowerUserWriter(provider: provider)
         let stageStore = StageStore(path: tempPath("restore-safety-stage"))
@@ -21,11 +21,72 @@ struct RestoreSafetyServiceTests {
 
         let snapshot = try service.writeSnapshot()
         provider.snapshots[0].frame.x = 400
+        provider.snapshots[0].pid = 222
+        if !sameApplication {
+            provider.snapshots[0].bundleID = "org.example.autre"
+            provider.snapshots[0].appName = "Autre"
+        }
         let status = service.status()
         let result = try service.apply()
 
         #expect(snapshot.windows.count == 1)
         #expect(status.exists)
+        #expect(status.windowCount == 1)
+        #expect(result.applied == 0)
+        #expect(result.missing == 1)
+        #expect(result.identityMismatches == 1)
+        #expect(writer.frames[provider.snapshots[0].id] == nil)
+    }
+
+
+    @Test
+    func legacyOwnerRequiresAnUnambiguousApplication() throws {
+        let window = powerWindow(1, x: 100)
+        #expect(window.matchesOwner(bundleID: "app.1", pid: nil))
+        #expect(!window.matchesOwner(bundleID: "", pid: nil))
+        #expect(!window.matchesOwner(bundleID: "other", pid: window.pid))
+    }
+
+    @Test(arguments: ["current", "legacy", "legacyChanged", "duplicate"])
+    func writesStatusAndAppliesManualSnapshot(format: String) throws {
+        let provider = PowerUserProvider(windows: [powerWindow(1, x: 100)])
+        let writer = PowerUserWriter(provider: provider)
+        let stageStore = StageStore(path: tempPath("restore-safety-stage"))
+        let snapshotService = SnapshotService(provider: provider, frameWriter: writer, stageStore: stageStore)
+        _ = snapshotService.snapshot()
+
+        let restorePath = tempPath("restore-safety")
+        defer { try? FileManager.default.removeItem(atPath: restorePath) }
+        let service = RestoreSafetyService(path: restorePath, service: snapshotService)
+
+        let snapshot = try service.writeSnapshot()
+        if format != "current" {
+            let url = URL(fileURLWithPath: restorePath)
+            var document = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            var rows = try #require(document["windows"] as? [[String: Any]])
+            if format.hasPrefix("legacy") { rows[0]["pid"] = nil }
+            if format == "legacyChanged" { provider.snapshots[0].title = "Document différent" }
+            if format == "duplicate" { rows.append(rows[0]) }
+            document["windows"] = rows
+            try JSONSerialization.data(withJSONObject: document).write(to: url)
+        }
+        provider.snapshots[0].frame.x = 400
+        let status = service.status()
+        let result = try service.apply()
+
+        #expect(snapshot.windows.count == 1)
+        #expect(status.exists)
+        if format == "legacyChanged" {
+            #expect(result.identityMismatches == 1)
+            #expect(writer.frames.isEmpty)
+            return
+        }
+        if format == "duplicate" {
+            #expect(result.missing == 2)
+            #expect(result.attempted == 0)
+            #expect(writer.frames.isEmpty)
+            return
+        }
         #expect(status.windowCount == 1)
         #expect(result.applied == 1)
         #expect(writer.frames[provider.snapshots[0].id]?.x == 100)
@@ -355,6 +416,7 @@ struct RestoreSafetyCoverageTests {
 
     private func hiddenWindow(_ id: UInt32, frame: Rect) -> WindowSnapshot {
         var window = powerWindow(id, x: frame.x)
+        window.pid = alivePID // même processus que le membre, sauf réattribution explicite
         window.frame = frame
         return window
     }
@@ -439,6 +501,20 @@ struct RestoreSafetyCoverageTests {
         #expect(result.attempted == 0)
         #expect(result.failed == 0)
         #expect(fixture.writer.requested[native.windowID] == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func previousOwnerCannotPreventOffscreenRescue(skipInactive: Bool) {
+        var old = member(2, pid: alivePID)
+        old.presentationState = .nativeFullscreen
+        var live = hiddenWindow(2, frame: hiddenFrame)
+        live.bundleID = "org.example.autre"
+        live.furniture = nil
+        let fixture = makeFixture(liveWindows: [live], hiddenMember: old)
+        defer { cleanup(fixture) }
+        let result = fixture.service.unhideAll(skipManagedInactiveStages: skipInactive)
+        #expect(result.applied == 1)
+        #expect(fixture.writer.requested[live.id]?.first != visibleFrame)
     }
 
     @Test
@@ -564,6 +640,17 @@ struct RestoreSafetyCoverageTests {
         #expect(result.attempted == 0)
         #expect(result.failed == 0)
         #expect(!fixture.service.shouldRestoreAfterProcessExit(pid: 42))
+    }
+
+    @Test
+    func vanishedScreenDoesNotTransferOldPositionToAnotherOwner() {
+        var live = hiddenWindow(2, frame: Rect(x: 1999, y: 100, width: 300, height: 300))
+        live.pid += 1
+        let fixture = makeFixture(liveWindows: [live], hiddenMember: member(2, pid: alivePID))
+        defer { cleanup(fixture) }
+        let result = fixture.service.unhideAll()
+        #expect(result.missing == 1)
+        #expect(fixture.writer.requested[live.id]?.first != visibleFrame)
     }
 
     @Test

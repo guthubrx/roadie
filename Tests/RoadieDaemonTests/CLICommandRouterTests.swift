@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 import Testing
-import RoadieAX
+@testable import RoadieAX
 import RoadieCore
 @testable import RoadieDaemon
 
@@ -10,7 +10,32 @@ import RoadieCore
 @MainActor
 @Suite(.serialized)
 struct CLICommandRouterTests {
-    private func router() -> CLICommandRouter {
+    @Test func placementHistoryDoesNotGuessAndInventoryHelpIsExplicit() {
+        let frames = WrittenFrameRegistry()
+        let cli = router(frames: frames)
+        let result = cli.run(["window", "explain", "1"])
+        #expect(result.exitCode == 0)
+        #expect(result.stdout.contains("Aucune tentative connue"))
+        let target = CGRect(x: 120, y: 80, width: 400, height: 300)
+        var update = WindowFrameUpdate(window: powerWindow(1, x: 0), frame: target)
+        update.trigger = .stage
+        update.ruleID = "courrier"
+        frames.observe(update, generation: 1, actual: nil, failure: .quarantined, at: Date(), isCurrent: { true })
+        let first = cli.run(["window", "explain", "1"]).stdout
+        #expect(first.contains("courrier"))
+        #expect(first.contains("mise à l’écart"))
+        update.trigger = .retry
+        frames.observe(update, generation: 2, actual: target, failure: .unknown, at: Date(), isCurrent: { true })
+        let last = cli.run(["window", "explain", "1"]).stdout
+        #expect(last.contains("Position confirmée"))
+        #expect(last.contains("Tentatives · 2"))
+        #expect(cli.run(["help", "windows"]).stdout.contains("query windows"))
+        #expect(cli.run(["help", "query"]).stdout.contains("windows list"))
+        #expect(!CLICommandRouter.isDaemonRouted(["windows", "list"]))
+        #expect(CLICommandRouter.isDaemonRouted(["query", "windows"]))
+    }
+
+    private func router(frames: WrittenFrameRegistry = WrittenFrameRegistry()) -> CLICommandRouter {
         CLICommandRouter(makeService: { _ in
             let provider = PowerUserProvider(windows: [powerWindow(1, x: 0)])
             return SnapshotService(
@@ -20,7 +45,7 @@ struct CLICommandRouterTests {
                 intentStore: LayoutIntentStore(path: tempPath("cli-intents")),
                 stageStore: StageStore(path: tempPath("cli-stages")),
                 events: EventLog(path: tempPath("cli-events")),
-                persistStateChanges: false
+                persistStateChanges: false, frameRegistry: frames
             )
         })
     }
@@ -219,6 +244,26 @@ struct CLICommandRouterTests {
     func relativeConfigPathIsResolvedFromClientDirectory() {
         let argv = CommandSocketServer.resolvingPaths(["rules", "list", "--config", "conf/r.toml"], cwd: "/Users/x")
         #expect(argv == ["rules", "list", "--config", "/Users/x/conf/r.toml"])
+    }
+
+    @Test func socketMeasuresActualReloadWithoutItsPath() async throws {
+        let config = tempPath("config-timing") + ".toml"
+        try "[tiling]\n".write(toFile: config, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(atPath: config) }
+        let path = socketPath()
+        let cli = CLICommandRouter(configReload: ConfigReloadService(activePath: config))
+        let server = try #require(CommandSocketServer.start(router: cli, path: path))
+        defer { server.stop() }
+        let reply = await Task.detached {
+            CommandSocketClient.send(CommandSocketRequest(argv: ["config", "reload", "--config", config]), path: path)
+        }.value
+        guard case .response(let response) = reply else { Issue.record("Pas de réponse du service"); return }
+        #expect(response.exitCode == 0)
+        let logged = try #require(EventLog().envelopes(limit: 30).last { $0.type == "command.config_reload" })
+        #expect(Set(logged.payload.keys) == ["wait_us", "execution_us"])
+        let row = try #require(PerformanceLogService().summary(limit: 30).rows.first { $0.eventType == logged.type })
+        #expect(row.maxWaitMs != nil && row.maxExecutionMs != nil)
+        print("Rechargement local de test (ms) · attente \(row.maxWaitMs ?? -1) · traitement \(row.maxExecutionMs ?? -1)")
     }
 
     @Test

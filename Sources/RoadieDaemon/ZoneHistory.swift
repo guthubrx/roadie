@@ -184,8 +184,8 @@ final class ZoneHistory {
         }
     }
 
-    func forgetClicks(bundleID: String) -> [String] {
-        update { $0.removeAll { $0.fromClick == true && $0.bundleID == bundleID } } ?? []
+    func forgetClicks(bundleID: String) -> [String]? {
+        update { $0.removeAll { $0.fromClick == true && $0.bundleID == bundleID } }
     }
 
     @discardableResult

@@ -289,6 +289,16 @@ roadied --version
 ```
 Previous run logs stay in `~/.roadies/roadied.stdout.log.1` and `~/.roadies/roadied.stderr.log.1`. If windows stop moving after a rebuild, check Accessibility for `~/Applications/Roadie.app` and run `make restart`. A watcher restores hidden windows automatically on crash (disable with `roadied run --yes --no-restore-safety`).
 
+### Understanding a window move
+
+- `roadie window explain` shows the current decision and the last known placement attempt for the focused window. Add a window number to inspect another window. This in-memory record covers up to 512 windows and may be unavailable after a restart or an ownership change.
+- `roadie windows list --json` uses the terminal's local permissions. Prefer `roadie query windows --json` for scripts that need the running service's desktop and stage context.
+- `roadie performance summary --limit 500` reports peak main-thread wait and execution times by command family in recent events.
+- `roadie events tail 50 --redacted` shares only timestamps and known event types. Old raw logs may still contain window titles. New events omit title fields and event log files are owner-only.
+- In a Git checkout, `make install` requires a clean revision before and after compilation. After `make restart`, compare `roadied --version` and `buildCommit` in `~/.roadies/daemon-status.json` with `git rev-parse --short=8 HEAD`. Source archives remain installable without a verified revision.
+
+### Source layout
+
 ```text
 Sources/RoadieAX       Accessibility and system window snapshots
 Sources/RoadieCore     Shared types, geometry, config

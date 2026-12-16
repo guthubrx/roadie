@@ -255,12 +255,65 @@ public struct EventLog: Sendable {
     /// Pose l'épisode courant sur l'événement s'il n'en porte pas (sans prolonger l'épisode).
     public func append(_ event: RoadieEvent) {
         var event = event
+        // Les messages libres de navigation peuvent contenir le texte de la zone cliquée.
+        let navigation = ["zone.", "switcher.", "launcher.", "target_mode.", "window."].contains { event.type.hasPrefix($0) }
+        event.details = event.details.filter { !Self.isPrivateField($0.key, freeText: navigation) }
         if event.episodeId == nil { event.episodeId = episodes.current }
         write(event)
     }
 
     public func append(_ event: RoadieEventEnvelope) {
+        var event = event
+        let validation = event.type == "rule.failed" && event.subject?.kind == "config"
+        event.payload = Self.sanitizedPayload(event.payload, keepDiagnostic: validation)
         write(event)
+    }
+
+    private static func isPrivateField(_ key: String, freeText: Bool) -> Bool {
+        let field = key.lowercased()
+        return field.contains("title") || (freeText && field == "message")
+    }
+
+    private static func sanitizedPayload(_ values: [String: AutomationPayload],
+                                         keepDiagnostic: Bool = false) -> [String: AutomationPayload] {
+        func clean(_ value: AutomationPayload) -> AutomationPayload {
+            switch value {
+            case .object(let fields): .object(sanitizedPayload(fields))
+            case .array(let array): .array(array.map(clean))
+            default: value
+            }
+        }
+        return values.filter { !isPrivateField($0.key, freeText: !keepDiagnostic) }.mapValues(clean)
+    }
+
+    /// Ne jamais recopier les champs libres, même si le journal précède le filtrage des titres.
+    public func redactedTail(limit: Int) -> [String] {
+        let catalog = AutomationEventCatalog()
+        let formatter = ISO8601DateFormatter()
+        return envelopes(limit: limit).compactMap { event in
+            let type = catalog.contains(event.type) ? event.type : "other"
+            let fields = ["timestamp": formatter.string(from: event.timestamp), "type": type]
+            guard let data = try? Self.encoder.encode(fields) else { return nil }
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    /// Migration au démarrage sans réécriture du contenu ni suivi des liens symboliques.
+    public func protectExistingFiles() throws {
+        var firstFailure: Error?
+        for index in 0...retainedBackups {
+            let path = index == 0 ? url.path : backupURL(index).path
+            do {
+                let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+                if fd < 0 && errno == ENOENT { continue }
+                guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                defer { close(fd) }
+                try Self.restrictAccess(fd)
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        if let firstFailure { throw firstFailure }
     }
 
     /// Sûr entre processus et entre threads (SPEC-016 T017) : en production, regroupe en lots
@@ -292,11 +345,19 @@ public struct EventLog: Sendable {
     }
 
     private func appendLocked(_ line: Data) throws {
-        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
+        try Self.restrictAccess(fd)
         let written = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
         guard written == line.count else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private static func restrictAccess(_ fd: Int32) throws {
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1 else { throw POSIXError(.EPERM) }
+        if info.st_mode & 0o777 != 0o600, fchmod(fd, 0o600) != 0 { throw POSIXError(.EPERM) }
     }
 
     /// O(n) en temps et mémoire, n = octets lus : chaque bloc est compté une fois,

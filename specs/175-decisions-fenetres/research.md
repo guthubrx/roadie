@@ -1,0 +1,7 @@
+# Choix et vérifications préalables
+
+- Les essais isolés de la revue ont reproduit une autre application au même numéro et une double attribution des règles. La capture actuelle conserve déjà l'application. Ajouter le processus facultatif pour lire les anciennes sauvegardes. Une contradiction invalide le cadre.
+- Le premier résultat trié décide déjà. Conserver cet ordre, partager le calcul et séparer sélection, exécution et effet confirmé. Le registre d'écritures expire certains cadres et ne détient pas le propriétaire. Un dernier résultat borné par fenêtre suffit, sans historique de titres.
+- La carte et la zone ignorent toutes deux le booléen d'ajout. La transaction des paramètres sait distinguer l'échec. Ne pas déduire une réussite du seul retrait visuel. Le panneau natif possède un libellé de statut, une recherche et des filtres. Garder ces commandes et le clavier. Contrôler le rendu natif hors écran.
+- Les deux inventaires ont des contrats distincts. Les fusionner casserait les scripts. Les mesures de la revue ne démontrent aucun gel. Mesurer avant de déplacer le travail, en séparant attente et traitement. Protéger les valeurs des journaux, sans modifier les documents de restauration.
+- Le marquage dirty observé rend l'installation invérifiable. Construire depuis une révision propre, préserver la signature et comparer la référence au redémarrage. Pas de publication de version.

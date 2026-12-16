@@ -10,7 +10,7 @@ Ajouter ici uniquement les regles propres au projet. Ne pas dupliquer la constit
 
 ## Constitution Globale Obligatoire
 
-La constitution globale utilisateur est la source de verite et DOIT etre lue avant toute specification, planification, generation de taches, implementation ou revue :
+La constitution globale utilisateur est la source de verite. Claude et Codex la recoivent deja dans leurs consignes globales : ne pas la relire. Un agent qui ne l'a pas en contexte DOIT la lire avant toute specification, planification, generation de taches, implementation ou revue :
 
 `~/.speckit/constitution.md`
 

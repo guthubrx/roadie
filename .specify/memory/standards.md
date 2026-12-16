@@ -49,6 +49,7 @@ Ce fichier indexe le patrimoine utilisateur sans le copier dans le projet.
 - `/Users/moi/.speckit/ref/adversarial-review.md`
 - `/Users/moi/.speckit/ref/agent-orchestration.md`
 - `/Users/moi/.speckit/ref/code-quality-details.md`
+- `/Users/moi/.speckit/ref/constitution-detail-1.11.0.md`
 - `/Users/moi/.speckit/ref/deep-research.md`
 - `/Users/moi/.speckit/ref/speckit-workflow.md`
 - `/Users/moi/.speckit/ref/standards-backend.md`

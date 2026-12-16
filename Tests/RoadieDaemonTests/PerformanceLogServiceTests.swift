@@ -1,10 +1,23 @@
 import Foundation
 import Testing
 import RoadieCore
-import RoadieDaemon
+@testable import RoadieDaemon
 
 @Suite
 struct PerformanceLogServiceTests {
+    @Test func measuresWaitingSeparatelyWithoutLeakingArguments() throws {
+        let path = tempPath("command-latency")
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let log = EventLog(path: path)
+        let service = PerformanceLogService(eventLog: log)
+        service.recordCommand(["config", "reload", "secret"], waitNs: 123_000, executionNs: 4_567_000)
+        let row = try #require(service.summary().rows.first)
+        #expect(row.eventType == "command.config_reload")
+        #expect(row.maxWaitMs == 0.123)
+        #expect(row.maxExecutionMs == 4.567)
+        #expect(!log.tail().joined().contains("secret"))
+    }
+
     @Test
     func summarizesInteractionEventsFromEventLogOnly() throws {
         let url = FileManager.default.temporaryDirectory

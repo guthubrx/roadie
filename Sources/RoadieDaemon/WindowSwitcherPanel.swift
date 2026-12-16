@@ -212,11 +212,11 @@ final class WindowSwitcherCardView: NSView {
         titleField.maximumNumberOfLines = 1
         let subtitleField = NSTextField(labelWithString: subtitle)
         subtitleField.font = appearance.font(size: max(appearance.fontSize - 3, 10), weight: .regular)
-        subtitleField.textColor = .secondaryLabelColor
+        subtitleField.textColor = .labelColor.withAlphaComponent(0.90)
         subtitleField.lineBreakMode = .byTruncatingTail
         subtitleField.maximumNumberOfLines = 1
         let imageView = WindowSwitcherThumbnailView()
-        imageView.image = image ?? appIcon
+        imageView.image = image ?? appIcon ?? NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         imageView.fillsThumbnail = appearance.compactCaptions && !iconOnly && image != nil
         imageView.isIcon = appearance.style == .thumbnails && (iconOnly || image == nil)
         imageView.imageScaling = .scaleProportionallyUpOrDown
@@ -494,7 +494,7 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         for line in [footerLine, detailLine] { line.boxType = .separator; effect.addSubview(line) }
 
         statusLabel.alignment = .center
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = .labelColor
 
         actionsButton.addItem(withTitle: "Actions")
         for action in WindowSwitcherAction.allCases {
@@ -552,7 +552,15 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         if field.stringValue != query { field.stringValue = query }
         previewShown = switcherAppearance.preview && !entries.isEmpty
         rebuildContent()
-        setStatus(entries.isEmpty ? emptyMessage : "")
+        if !entries.isEmpty {
+            setStatus("")
+        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setStatus(tr("Aucun résultat. Effacez la recherche.", "No results. Clear the search."))
+        } else if scopeFilter != nil {
+            setStatus(tr("Aucun résultat avec ce filtre.", "No results with this filter."))
+        } else {
+            setStatus(emptyMessage)
+        }
         select(selectedID, previewImage: previewImage)
     }
 
@@ -565,7 +573,7 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
             rebuildContent()
         }
         if let scopeFilter = activeScopeFilter {
-            selectionLabel.textColor = .secondaryLabelColor
+            selectionLabel.textColor = .labelColor
             selectionLabel.stringValue = scopeFilter == "application"
                 ? tr("Filtre actif : application courante (A pour tout afficher)", "Active filter: current app (A to show all)")
                 : tr("Filtre actif : écran courant (D pour tout afficher)", "Active filter: current display (D to show all)")
@@ -580,9 +588,26 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         relayout()
     }
 
-    func showActionError() {
-        selectionLabel.stringValue = tr("Action refusée par l’application. Réessayez ou choisissez une autre fenêtre.",
-                                        "The app refused the action. Try again or choose another window.")
+    static var actionRefused: String {
+        tr("Action refusée par l’application. Réessayez ou choisissez une autre fenêtre.",
+           "The app refused the action. Try again or choose another window.")
+    }
+
+    static var removalRefused: String {
+        tr("Retrait impossible. Réessayez.", "Could not remove. Try again.")
+    }
+
+    static var cleanupRefused: String {
+        tr("Exclusion enregistrée. Zones conservées. Réessayez.",
+           "Exclusion saved. Zones kept. Try again.")
+    }
+
+    static var exclusionRefused: String {
+        tr("Exclusion non enregistrée. Réessayez.", "Exclusion not saved. Try again.")
+    }
+
+    func showActionError(_ message: String = WindowSwitcherPanel.actionRefused) {
+        selectionLabel.stringValue = message
         selectionLabel.textColor = .systemOrange
         relayout()
     }

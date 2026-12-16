@@ -95,6 +95,8 @@ elif command == "codesign":
             print('designated => identifier "com.roadie.roadied" and certificate leaf = H"'
                   + state["leaf_hash"] + '"')
 elif command == "with-xcode":
+    if state.get("edit_during_build"):
+        Path("changed-during-build").write_text("change")
     if "--show-bin-path" in args:
         print(state["build_dir"])
 elif command == "build-app-bundle":
@@ -160,7 +162,7 @@ class LifecycleTests(unittest.TestCase):
 
     def run_script(self, name, *args):
         self.save_state()
-        result = subprocess.run([str(self.scripts / name), *args], env=self.env,
+        result = subprocess.run([str(self.scripts / name), *args], check=False, env=self.env,
                                 cwd=self.repo, capture_output=True, text=True, timeout=10)
         self.load_state()
         return result
@@ -261,7 +263,7 @@ class LifecycleTests(unittest.TestCase):
         plist.parent.mkdir(parents=True, exist_ok=True)
         plist.write_text("plist de test")
         self.save_state()
-        result = subprocess.run(["make", "restart"], env=self.env, cwd=self.repo,
+        result = subprocess.run(["make", "restart"], check=False, env=self.env, cwd=self.repo,
                                 capture_output=True, text=True, timeout=10)
         self.load_state()
         return result
@@ -323,7 +325,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertNotIn("active et demarre", result.stdout)
                 self.assertLessEqual(self.state["calls"].count(["sleep", "0.1"]), 30)
 
-    def test_install_marks_tracked_and_untracked_changes_in_build_identity(self):
+    def test_install_requires_a_stable_clean_revision(self):
         # Vrai dépôt Git, commandes système simulées : aucune installation sur le poste.
         def git(*args):
             return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
@@ -334,16 +336,25 @@ class LifecycleTests(unittest.TestCase):
         commit = git("rev-parse", "--short=8", "HEAD")
         source = self.repo / "Sources/RoadieDaemon/DaemonHealth.swift"
         original = source.read_text()
-        for mode in ("clean", "tracked", "untracked"):
+        for mode in ("clean", "tracked", "untracked", "during_build"):
             with self.subTest(mode=mode):
                 source.write_text(original + ("// change\n" if mode == "tracked" else ""))
                 extra = self.repo / "new-setting.txt"
-                if mode == "untracked": extra.write_text("new\n")
+                if mode == "untracked":
+                    extra.write_text("new\n")
+                self.state["edit_during_build"] = mode == "during_build"
                 self.state["calls"] = []
                 result = self.run_script("install")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                call = next(c for c in self.state["calls"] if c[0] == "build-app-bundle")
-                self.assertEqual(call[-1], commit + ("-dirty" if mode != "clean" else ""))
+                bundles = [c for c in self.state["calls"] if c[0] == "build-app-bundle"]
+                if mode == "clean":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(bundles[0][-1], commit)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("révision", result.stderr)
+                    self.assertFalse(bundles)
+                    if mode == "during_build":
+                        self.assertTrue((self.repo / "changed-during-build").exists())
                 extra.unlink(missing_ok=True)
 
     def test_install_keeps_the_requested_build_concurrency(self):

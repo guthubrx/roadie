@@ -289,6 +289,16 @@ roadied --version
 ```
 Les journaux précédents restent dans `~/.roadies/roadied.stdout.log.1` et `~/.roadies/roadied.stderr.log.1`. Si les fenêtres cessent de bouger après une recompilation, vérifie Accessibilité pour `~/Applications/Roadie.app` puis `make restart`. Un processus de surveillance réaffiche les fenêtres automatiquement en cas de crash (`roadied run --yes --no-restore-safety` pour le désactiver).
 
+### Comprendre un déplacement
+
+- `roadie window explain` détaille la décision actuelle et la dernière tentative connue pour la fenêtre active. Ajoutez son numéro pour en examiner une autre. Le dernier résultat est conservé en mémoire pendant la session, dans la limite de 512 fenêtres. Un redémarrage ou un changement de propriétaire peut rendre cette information indisponible.
+- `roadie windows list --json` lit l'inventaire local avec les permissions du terminal. `roadie query windows --json` interroge le service actif et ajoute le contexte de bureau et de stage. Pour les scripts qui pilotent Roadie, privilégiez la seconde commande.
+- `roadie performance summary --limit 500` indique, par famille de commandes, les maxima d'attente et d'exécution sur le fil de l'interface dans les événements récents.
+- `roadie events tail 50 --redacted` limite le partage aux dates et aux types connus. Les anciens journaux bruts peuvent encore contenir des titres. Les nouveaux événements omettent les champs de titre et les fichiers du journal sont réservés au propriétaire.
+- Depuis un dépôt Git, `make install` exige une révision propre avant et après compilation. Après `make restart`, comparez `roadied --version` et le champ `buildCommit` de `~/.roadies/daemon-status.json` avec `git rev-parse --short=8 HEAD`. Une archive sans Git reste installable sans référence vérifiable.
+
+### Organisation du code
+
 ```text
 Sources/RoadieAX       Snapshots système et Accessibilité
 Sources/RoadieCore     Types partagés, géométrie, configuration

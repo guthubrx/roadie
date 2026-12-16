@@ -628,7 +628,11 @@ extension SnapshotService {
                 return StageSceneContext(display: sceneDisplays[0], frame: frame,
                     stationary: StageSceneContext.stationaryFrames(in: observed.windows, moving: moving, on: sceneDisplays[0]))
             } : nil
-        let result = apply(plan, generation: generation, publish: !immediately,
+        let trigger: PlacementObservation.Trigger = cause.hasPrefix("stage.") ? .stage
+            : cause.hasPrefix("desktop.") ? .desktop : cause.hasPrefix("display.") ? .display : .layout
+        var attributed = plan
+        for index in attributed.commands.indices { attributed.commands[index].trigger = trigger }
+        let result = apply(attributed, generation: generation, publish: !immediately,
                            animation: cause.hasPrefix("stage.") ? .stage : .move,
                            transitionDirection: placement.transitionDirection, animationDisplays: observed.displays, stageScene: scene)
         if let episode, let scope = treeScopes.first {
