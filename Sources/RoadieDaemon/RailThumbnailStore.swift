@@ -1,7 +1,8 @@
-import RoadieAX
 import AppKit
 import CoreGraphics
 import Foundation
+import os
+import RoadieAX
 import RoadieCore
 import RoadieStages
 import ScreenCaptureKit
@@ -55,6 +56,13 @@ final class RailThumbnailStore {
     private var didLogMissingPermission = false
     private let drmRefreshInterval: TimeInterval = 2
     private let refreshInterval: TimeInterval = 5
+    /// Fenêtre parquée sur stage inactive déjà en cache : son rendu GPU ne change pas hors écran,
+    /// inutile de solliciter ScreenCaptureKit toutes les 2 à 5 s.
+    static let parkedRefreshInterval: TimeInterval = 60
+    /// Délai maximal d'une capture ScreenCaptureKit : empêche toute fuite de continuation Swift
+    /// (`SWIFT TASK CONTINUATION MISUSE`) ou verrouillage permanent de `inFlight`/`sceneCaptureBusy`
+    /// si `replayd`/`WindowServer` abandonne un callback sous forte charge.
+    nonisolated static let captureTimeoutSeconds: TimeInterval = 4.0
     private let onMissingPermission: () -> Void
 
     init(onMissingPermission: @escaping () -> Void = {}) {
@@ -102,6 +110,12 @@ final class RailThumbnailStore {
         ids.map { "\($0.rawValue):\(revisions[$0, default: 0])" }.joined(separator: ",")
     }
 
+    /// Libère immédiatement les captures haute résolution d'Overview (appelé à la fermeture d'Overview)
+    /// pour éviter de retenir jusqu'à 12 tampons Retina pendant 90 s au repos.
+    func purgeDetailedCache() {
+        detailed.removeAll(keepingCapacity: false)
+    }
+
     func hasCapturedImage(for windowID: WindowID) -> Bool { images[windowID] != nil }
 
     /// Dernière capture nette et sa date (vue d’ensemble). O(1).
@@ -115,6 +129,8 @@ final class RailThumbnailStore {
     /// Un seul lot à la fois. Les fenêtres protégées (contenu DRM juste après un changement de focus) sont ignorées.
     // O(m log m) - m = nombre de membres affichés.
     /// `liveFrames` : cadres du relevé courant ; ils fixent les proportions de la capture.
+    /// `parkedWindowIDs` : fenêtres déjà parquées hors écran (stage inactive) ; si elles ont déjà
+    /// une vignette en cache, leur rafraîchissement est espacé à `parkedRefreshInterval` (60 s).
     /// `ifNarrowerThan` : une vignette en cache moins large que cette valeur (points) est refaite sans
     /// attendre l’intervalle, pour un affichage plus grand. Retourne les fenêtres effectivement lancées.
     @discardableResult
@@ -124,7 +140,8 @@ final class RailThumbnailStore {
         liveFrames: [WindowID: Rect],
         displayWidth: CGFloat,
         budget: Int,
-        ifNarrowerThan minimumWidth: CGFloat? = nil
+        ifNarrowerThan minimumWidth: CGFloat? = nil,
+        parkedWindowIDs: Set<WindowID> = []
     ) -> [WindowID] {
         guard budget > 0, inFlight.isEmpty else { return [] }
         let now = Date()
@@ -132,7 +149,7 @@ final class RailThumbnailStore {
             .filter { member in
                 guard !protectedWindowIDs.contains(member.windowID) else { return false }
                 if let minimumWidth, (images[member.windowID]?.size.width ?? 0) < minimumWidth, inFlight.isEmpty { return true }
-                return isDue(member, now: now)
+                return isDue(member, now: now, isParked: parkedWindowIDs.contains(member.windowID))
             }
             .sorted { lastActivity(of: $0.windowID) < lastActivity(of: $1.windowID) }
             .prefix(budget)
@@ -148,7 +165,10 @@ final class RailThumbnailStore {
         return ids
     }
 
-    private func isDue(_ member: PersistentStageMember, now: Date) -> Bool {
+    func isDue(_ member: PersistentStageMember, now: Date, isParked: Bool = false) -> Bool {
+        if isParked, images[member.windowID] != nil {
+            return now.timeIntervalSince(lastActivity(of: member.windowID)) >= Self.parkedRefreshInterval
+        }
         let interval = Self.isDRMSensitiveBundle(member.bundleID) ? drmRefreshInterval : refreshInterval
         return now.timeIntervalSince(lastActivity(of: member.windowID)) >= interval
     }
@@ -181,7 +201,7 @@ final class RailThumbnailStore {
         }
         if Self.needsEnumeration(requested: ids, cached: Set(shareableWindows.keys),
                                  absentUntil: absentUntil, now: startedAt) {
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+            guard let content = await Self.shareableContentBounded() else {
                 return
             }
             sceneDisplays = content.displays
@@ -249,7 +269,7 @@ final class RailThumbnailStore {
         guard !sceneMetadataBusy, CGPreflightScreenCaptureAccess() else { return }
         sceneMetadataBusy = true
         defer { sceneMetadataBusy = false }
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+        guard let content = await Self.shareableContentBounded() else { return }
         sceneDisplays = content.displays; sceneApplications = content.applications
     }
 
@@ -281,7 +301,7 @@ final class RailThumbnailStore {
         config.showsCursor = false; config.scalesToFit = true
         let excluded = sceneApplications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
-        guard let raw = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return nil }
+        guard let raw = await Self.captureImageBounded(contentFilter: filter, configuration: config) else { return nil }
         return raw.detachedSRGBBitmapCopy() ?? raw
     }
 
@@ -294,7 +314,7 @@ final class RailThumbnailStore {
         dragCaptureBusy = true
         defer { dragCaptureBusy = false }
         if shareableWindows[source.id]?.owningApplication?.processID != source.pid {
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return nil }
+            guard let content = await Self.shareableContentBounded() else { return nil }
             shareableWindows = Dictionary(content.windows.map { (WindowID(rawValue: $0.windowID), $0) }, uniquingKeysWith: { a, _ in a })
         }
         guard let window = shareableWindows[source.id], window.owningApplication?.processID == source.pid,
@@ -307,7 +327,7 @@ final class RailThumbnailStore {
         config.colorSpaceName = CGColorSpace.sRGB
         config.showsCursor = false; config.scalesToFit = true; config.preservesAspectRatio = true
         config.ignoreShadowsSingleWindow = true
-        guard let raw = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config) else { return nil }
+        guard let raw = await Self.captureImageBounded(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config) else { return nil }
         return raw.detachedSRGBBitmapCopy() ?? raw
     }
 
@@ -328,7 +348,67 @@ final class RailThumbnailStore {
         configuration.showsCursor = false
         configuration.ignoreShadowsSingleWindow = true
         let filter = SCContentFilter(desktopIndependentWindow: window)
-        return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        return await Self.captureImageBounded(contentFilter: filter, configuration: configuration)
+    }
+
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    /// Énumération ScreenCaptureKit avec garde-fou temporel (même protection anti-fuite de
+    /// continuation que `captureImageBounded`).
+    private static func shareableContentBounded(
+        timeout: TimeInterval = RailThumbnailStore.captureTimeoutSeconds
+    ) async -> SCShareableContent? {
+        let box: UncheckedSendableBox<SCShareableContent?> = await withCheckedContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (UncheckedSendableBox<SCShareableContent?>) -> Void = { wrapped in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: wrapped)
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                finish(UncheckedSendableBox(value: nil))
+            }
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, _ in
+                finish(UncheckedSendableBox(value: content))
+            }
+        }
+        return box.value
+    }
+
+    /// Capture ScreenCaptureKit avec garde-fou temporel : garantit une reprise unique de la
+    /// continuation même si `replayd` / `WindowServer` abandonne le callback sous forte charge
+    /// (élimine les fuites `SWIFT TASK CONTINUATION MISUSE` et les verrous `inFlight` figés).
+    private static func captureImageBounded(
+        contentFilter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        timeout: TimeInterval = RailThumbnailStore.captureTimeoutSeconds
+    ) async -> CGImage? {
+        await withCheckedContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (CGImage?) -> Void = { image in
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume(returning: image)
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                finish(nil)
+            }
+            SCScreenshotManager.captureImage(contentFilter: contentFilter, configuration: configuration) { image, _ in
+                finish(image)
+            }
+        }
     }
 
     // Le titre change souvent pour une même fenêtre (prompt de terminal, onglet) : seul le bundle identifie l'application.

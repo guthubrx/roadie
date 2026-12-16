@@ -173,15 +173,29 @@ public struct GestureSession: Equatable, Sendable {
     public var endedAt: Date?
     /// Preuve de mouvement avec le bouton gauche enfoncé ; un clic seul ne demande aucune attente AX.
     public var didDrag: Bool
+    /// Vrai si macOS a émis un `AXWindowMoved` / `AXWindowResized` pendant cet appui (couvre tout
+    /// déplacement personnalisé hors barre de titre/bordure).
+    public var didObserveFrameChange: Bool
 
     public init(windowID: UInt32?, startFrame: CGRect?, startedAt: Date, endedAt: Date? = nil,
-                didDrag: Bool = false, startLocation: CGPoint? = nil) {
+                didDrag: Bool = false, startLocation: CGPoint? = nil, didObserveFrameChange: Bool = false) {
         self.windowID = windowID
         self.startFrame = startFrame
         self.startLocation = startLocation
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.didDrag = didDrag
+        self.didObserveFrameChange = didObserveFrameChange
+    }
+
+    /// Vrai si le geste peut déplacer ou redimensionner la fenêtre (barre de titre 64 pt, bande
+    /// de bordure 12 pt, géométrie inconnue, ou événement AX de cadre déjà observé pendant le clic).
+    /// Permet d'ignorer les simples sélections de texte dans le contenu sans jamais manquer un geste. O(1).
+    public var couldAffectWindowGeometry: Bool {
+        if didObserveFrameChange { return true }
+        guard let startFrame, let startLocation else { return true }
+        if !startFrame.insetBy(dx: 12, dy: 12).contains(startLocation) { return true }
+        return startLocation.y - startFrame.minY <= 64
     }
 }
 
@@ -368,10 +382,21 @@ public final class UserInputActivity: @unchecked Sendable {
                 startFrame: startFrame,
                 startedAt: startedAt,
                 didDrag: true,
-                startLocation: location
+                startLocation: location,
+                didObserveFrameChange: true
             )
             gesture = adopted
             return adopted
+        }
+    }
+
+    /// Signale qu'une fenêtre a réellement bougé ou changé de taille pendant l'appui en cours :
+    /// même si le clic a démarré au centre du contenu (drag personnalisé), le geste sera réconcilié. O(1).
+    public func noteWindowFrameEvent() {
+        lock.withLock {
+            if gesture != nil {
+                gesture?.didObserveFrameChange = true
+            }
         }
     }
 
@@ -423,6 +448,7 @@ public final class UserInputActivity: @unchecked Sendable {
             session.startLocation = previous.startLocation
             session.startedAt = previous.startedAt
             session.didDrag = previous.didDrag || session.didDrag
+            session.didObserveFrameChange = previous.didObserveFrameChange || session.didObserveFrameChange
         }
         session.endedAt = endedAt
         finishedGesture = session
@@ -440,6 +466,15 @@ public final class UserInputActivity: @unchecked Sendable {
     /// Vrai si la session terminée en attente comporte un mouvement effectif (`didDrag`). O(1).
     public var hasPendingDraggedGesture: Bool {
         lock.withLock { finishedGesture?.didDrag == true }
+    }
+
+    /// Vrai si la session terminée en attente a bougé dans une zone pouvant affecter la géométrie
+    /// d'une fenêtre (exclut les simples sélections de texte sans mouvement AX). O(1).
+    public var hasPendingGeometryGesture: Bool {
+        lock.withLock {
+            guard let session = finishedGesture, session.didDrag else { return false }
+            return session.couldAffectWindowGeometry
+        }
     }
 
     public func recordInput(at date: Date = Date()) {

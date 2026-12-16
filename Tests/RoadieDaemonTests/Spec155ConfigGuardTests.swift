@@ -64,7 +64,7 @@ import RoadieCore
         config.switcher.zoneClicksPerApp = [ZoneClicksAppConfig(app: "Test", count: 2)]
         config.shortcuts = [CommandShortcut(keys: "command+f", command: "targets search")]
         config.rules = [WindowRule(id: "test", match: RuleMatch(app: "Test", appRegex: "Test", title: "Title", titleRegex: "Title",
-            role: "AXWindow", subrole: "AXStandardWindow", display: "1", desktop: "1", stage: "1", isFloating: false),
+            commandRegex: "playwright", role: "AXWindow", subrole: "AXStandardWindow", display: "1", desktop: "1", stage: "1", isFloating: false),
             action: RuleAction(manage: true, exclude: false, assignDesktop: "1", assignDisplay: "1", assignStage: "1",
                 follow: false, floating: false, layout: "bsp", gapOverride: 8, scratchpad: "test", emitEvent: false, rememberFrame: true))]
 

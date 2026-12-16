@@ -154,6 +154,9 @@ private func acquireInstanceLock(_ lockName: String, label: String) {
     ShutdownRegistry.install()
     // La closure retient le verrou : sans elle, `deinit` le libérerait à la sortie de portée.
     ShutdownRegistry.register { lock.release() }
+    // Enregistré juste après `lock.release()` (ordre LIFO) : vide tous les lots d'événements
+    // après la fin de l'arrêt des composants et juste avant de relâcher le verrou d'instance.
+    ShutdownRegistry.register { EventLog.flushAll() }
 }
 
 /// Lance NSApplication.run() sous verrou d'instance. Utilisé par les sous-commandes de
@@ -576,17 +579,19 @@ func startTilerComponent(safetyNetInterval: Double, ticks: Int?, displaySettleSe
             guard !UserInputActivity.shared.isCapturedPointerHeld else { return }
             if let snapshot = service.cachedGestureSnapshot(), nativeResize.begin(gesture, snapshot: snapshot) {
                 // Le suivi natif n'a pas besoin d'un inventaire AX complet au premier mouvement.
-            } else {
+            } else if gesture.couldAffectWindowGeometry {
                 _ = service.sharedSnapshot()
             }
-            EventLog().append(RoadieEvent(type: "window_gesture_target", details: [
-                "windowID": gesture.windowID.map(String.init) ?? "none",
-                "phase": "drag_started"
-            ]))
+            if gesture.couldAffectWindowGeometry {
+                EventLog().append(RoadieEvent(type: "window_gesture_target", details: [
+                    "windowID": gesture.windowID.map(String.init) ?? "none",
+                    "phase": "drag_started"
+                ]))
+            }
         },
         onRelease: { gestureEnded in
             nativeResize.end()
-            let didDrag = gestureEnded && UserInputActivity.shared.hasPendingDraggedGesture
+            let didDrag = gestureEnded && UserInputActivity.shared.hasPendingGeometryGesture
             scheduler.buttonsReleased(gestureEnded: didDrag)
         }
     )
@@ -595,6 +600,9 @@ func startTilerComponent(safetyNetInterval: Double, ticks: Int?, displaySettleSe
     let liveObserver = AXWindowEventObserver(onEvent: { event in
         let isFrameChange = event.name == kAXWindowMovedNotification as String
             || event.name == kAXWindowResizedNotification as String
+        if isFrameChange {
+            UserInputActivity.shared.noteWindowFrameEvent()
+        }
         // Destruction confirmée : la feuille de l'arbre est retirée tout de suite (A9).
         if event.name == kAXUIElementDestroyedNotification as String, let windowID = event.windowID {
             service.noteWindowDestroyed(WindowID(rawValue: windowID))
@@ -775,7 +783,10 @@ final class RestoreSafetyRuntimeController {
 
     func start() {
         do {
-            if let recovery = try service.startRun(pid: pid) {
+            // Au redémarrage immédiat de `roadied run`, ne réafficher que les fenêtres orphelines :
+            // les fenêtres déjà affectées à une stage inactive dans `stages.json` restent masquées
+            // pour éviter de déverser toutes les stages sur l'écran actif avant le premier tick.
+            if let recovery = try service.startRun(pid: pid, skipManagedInactiveStages: true) {
                 print("restore-recovery attempted=\(recovery.attempted) applied=\(recovery.applied) failed=\(recovery.failed)")
                 fflush(stdout)
             }

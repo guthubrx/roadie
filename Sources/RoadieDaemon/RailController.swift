@@ -1530,12 +1530,19 @@ public final class RailController {
             snapshot.windows.compactMap { visibleIDs.contains($0.window.id) ? ($0.window.id, $0.window.frame) : nil },
             uniquingKeysWith: { first, _ in first }
         )
+        let parkedWindowIDs = Set(snapshot.windows.compactMap { entry -> WindowID? in
+            guard visibleIDs.contains(entry.window.id),
+                  HiddenWindowPlacement.isHidden(entry.window.frame.cgRect, in: snapshot.displays)
+            else { return nil }
+            return entry.window.id
+        })
         thumbnails.requestCaptures(
             for: visibleMembers,
             protectedWindowIDs: protectedWindowIDs,
             liveFrames: liveFrames,
             displayWidth: config.previewWidth,
-            budget: initialThumbnailCaptureBudget
+            budget: initialThumbnailCaptureBudget,
+            parkedWindowIDs: parkedWindowIDs
         )
         if Self.isInteractiveRefresh(reason) {
             lastInteractiveRailRefreshAt = Date()

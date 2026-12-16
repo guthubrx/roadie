@@ -154,13 +154,16 @@ public struct RestoreSafetyService {
     /// fenêtres à l'écran) est cherché par l'écriture AX parmi toutes les fenêtres de son pid.
     /// Un membre introuvable dont le processus n'est pas prouvé mort compte comme échec.
     // O(n + m + f log f), n = fenêtres live, m = membres, f = échecs.
-    public func unhideAll() -> RestoreSafetyApplyResult {
+    public func unhideAll(skipManagedInactiveStages: Bool = false) -> RestoreSafetyApplyResult {
         // Génération ouverte à l'entrée de la commande (A13, T223).
         let generation = PlacementGeneration.shared.next()
         let current = service.snapshot(followFocus: false)
         let displays = current.displays
         let state = service.effectiveStageStore.state()
         let memberFrames = Self.visibleMemberFrames(state, displays: displays)
+        let managedInactiveIDs: Set<UInt32> = skipManagedInactiveStages
+            ? Set(Self.hiddenStageMembers(state).map { $0.windowID.rawValue })
+            : []
         var saved: RestoreSafetySnapshot?
         if case .loaded(let loaded) = loadSnapshotResult() { saved = loaded }
         let savedFrames = Self.visibleFrames(of: saved, displays: displays)
@@ -171,6 +174,7 @@ public struct RestoreSafetyService {
             .filter { $0.presentationState == .nativeFullscreen }.map { $0.windowID.rawValue })
         var skippedNativeIDs = Set<UInt32>()
         func addTarget(_ window: WindowSnapshot) {
+            guard !managedInactiveIDs.contains(window.id.rawValue) else { return }
             // L'état AX actuel prime sur l'ancien état du membre (sortie du plein écran).
             // macOS gère ces Spaces : les déplacer par AX ne restaure pas un parking Roadie.
             guard !(window.furniture?.isNativeFullscreen ?? nativeMemberIDs.contains(window.id.rawValue)) else {
@@ -195,38 +199,40 @@ public struct RestoreSafetyService {
         var unreachableIDs = Set<UInt32>()
         var staleIDs = Set<UInt32>()
         var offscreenMemberPIDs: [UInt32: Int32] = [:]
-        for member in Self.hiddenStageMembers(state) where !targetIDs.contains(member.windowID.rawValue) {
-            // L'inventaire de TOUS les Spaces fait foi pour une identité absente du
-            // relevé AX. Un PID encore vivant ne prouve pas que son ancienne fenêtre
-            // existe, ni qu'un identifiant réutilisé lui appartient encore.
-            if liveByID[member.windowID.rawValue] == nil, let inventory = current.existingWindowPIDs,
-               inventory[member.windowID] == nil || member.pid.map({ inventory[member.windowID] != $0 }) == true {
-                staleIDs.insert(member.windowID.rawValue)
-                continue
-            }
-            if let live = liveByID[member.windowID.rawValue] {
-                if !Self.isVisible(live.frame, displays: displays) { addTarget(live) }
-            } else if nativeMemberIDs.contains(member.windowID.rawValue) {
-                skippedNativeIDs.insert(member.windowID.rawValue)
-            } else if let pid = member.pid {
-                // pid mort : fenêtre fermée, rien à restaurer.
-                guard ProcessLiveness.isAlive(pid) else { continue }
-                if current.existingWindowPIDs?[member.windowID] == pid {
-                    offscreenMemberPIDs[member.windowID.rawValue] = pid
+        if !skipManagedInactiveStages {
+            for member in Self.hiddenStageMembers(state) where !targetIDs.contains(member.windowID.rawValue) {
+                // L'inventaire de TOUS les Spaces fait foi pour une identité absente du
+                // relevé AX. Un PID encore vivant ne prouve pas que son ancienne fenêtre
+                // existe, ni qu'un identifiant réutilisé lui appartient encore.
+                if liveByID[member.windowID.rawValue] == nil, let inventory = current.existingWindowPIDs,
+                   inventory[member.windowID] == nil || member.pid.map({ inventory[member.windowID] != $0 }) == true {
+                    staleIDs.insert(member.windowID.rawValue)
+                    continue
                 }
-                addTarget(WindowSnapshot(
-                    id: member.windowID,
-                    pid: pid,
-                    appName: "",
-                    bundleID: member.bundleID,
-                    title: member.title,
-                    frame: member.frame,
-                    isOnScreen: false,
-                    isTileCandidate: true
-                ))
-            } else if targetIDs.insert(member.windowID.rawValue).inserted {
-                // Sans pid connu (ancien fichier), ni adressable ni prouvée fermée.
-                unreachableIDs.insert(member.windowID.rawValue)
+                if let live = liveByID[member.windowID.rawValue] {
+                    if !Self.isVisible(live.frame, displays: displays) { addTarget(live) }
+                } else if nativeMemberIDs.contains(member.windowID.rawValue) {
+                    skippedNativeIDs.insert(member.windowID.rawValue)
+                } else if let pid = member.pid {
+                    // pid mort : fenêtre fermée, rien à restaurer.
+                    guard ProcessLiveness.isAlive(pid) else { continue }
+                    if current.existingWindowPIDs?[member.windowID] == pid {
+                        offscreenMemberPIDs[member.windowID.rawValue] = pid
+                    }
+                    addTarget(WindowSnapshot(
+                        id: member.windowID,
+                        pid: pid,
+                        appName: "",
+                        bundleID: member.bundleID,
+                        title: member.title,
+                        frame: member.frame,
+                        isOnScreen: false,
+                        isTileCandidate: true
+                    ))
+                } else if targetIDs.insert(member.windowID.rawValue).inserted {
+                    // Sans pid connu (ancien fichier), ni adressable ni prouvée fermée.
+                    unreachableIDs.insert(member.windowID.rawValue)
+                }
             }
         }
 
@@ -290,7 +296,7 @@ public struct RestoreSafetyService {
     /// verrou : une application figée ne bloque ni ce démarrage ni le watcher, et le watcher
     /// de l'instance précédente, qui trouve un marqueur repris, ne restaure pas une 2e fois.
     /// Si ce watcher restaure déjà (pid vivant dans le marqueur), le démarrage le laisse faire.
-    public func startRun(pid: Int32) throws -> RestoreSafetyApplyResult? {
+    public func startRun(pid: Int32, skipManagedInactiveStages: Bool = false) throws -> RestoreSafetyApplyResult? {
         let needsRecovery = try FileLock.withLock(path: recoveryLockPath) { () throws -> Bool in
             let markerResult = runMarkerResult()
             _ = try markRunStarted(pid: pid)
@@ -305,7 +311,7 @@ public struct RestoreSafetyService {
                 return !marker.cleanExit && marker.pid != pid && !recovering
             }
         }
-        return needsRecovery ? unhideAll() : nil
+        return needsRecovery ? unhideAll(skipManagedInactiveStages: skipManagedInactiveStages) : nil
     }
 
     /// Arrêt volontaire : note la demande, restaure les fenêtres puis marque l'arrêt propre si

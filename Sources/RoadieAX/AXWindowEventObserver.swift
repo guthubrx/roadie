@@ -176,7 +176,13 @@ public final class AXWindowEventObserver {
         // Un élément détruit ne doit jamais recevoir une nouvelle requête AX.
         let knownID = watchedWindowIDs[pid]?[element]
         let windowID = knownID ?? (isDestroyed ? nil : Self.windowID(of: element, pid: pid))
-        if isDestroyed { watchedWindowIDs[pid]?[element] = nil }
+        if isDestroyed {
+            watchedWindowIDs[pid]?[element] = nil
+            // Sous-élément interne détruit (menu, infobulle, nœud Electron/Chrome) et non une
+            // fenêtre suivie par `watchDestruction` : ne pas invalider les caches AX du processus
+            // ni déclencher un relevé complet inutile.
+            guard windowID != nil else { return }
+        }
         if name == kAXWindowCreatedNotification as String {
             watchDestruction(of: element, id: windowID, observer: observer, pid: pid)
         }

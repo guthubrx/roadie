@@ -305,6 +305,9 @@ public struct WindowFurniture: Equatable, Codable, Sendable {
 /// chaque appel AX environ 6 s (délai par défaut de macOS), et Roadie avec elle.
 enum AXMessaging {
     static let timeout: Float = 0.5
+    /// Délai plus court pour les lectures passives d'observation (évite qu'une app lente cumule
+    /// plusieurs demi-secondes sur un relevé ; les écritures explicites gardent `0.5 s`).
+    static let observationTimeout: Float = 0.25
 
     /// Valeur globale du processus, posée une seule fois sur l'élément système. Elle couvre
     /// les éléments fenêtre obtenus depuis une application.
@@ -313,28 +316,32 @@ enum AXMessaging {
     }()
 
     /// Élément application avec le délai court. Remplace `AXUIElementCreateApplication`.
-    static func application(_ pid: pid_t) -> AXUIElement {
+    static func application(_ pid: pid_t, timeout: Float = AXMessaging.timeout) -> AXUIElement {
         _ = systemWideTimeout
         let element = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(element, timeout)
         return element
     }
 
+    static func applicationForObservation(_ pid: pid_t) -> AXUIElement {
+        application(pid, timeout: observationTimeout)
+    }
+
     /// Pose le même délai court sur un élément fenêtre (certains appels sur fenêtre ignorent le délai système).
-    static func configure(_ element: AXUIElement) {
+    static func configure(_ element: AXUIElement, timeout: Float = AXMessaging.timeout) {
         _ = systemWideTimeout
         _ = AXUIElementSetMessagingTimeout(element, timeout)
     }
 }
 
 /// Registre des applications qui ne répondent plus à AX : pid -> date de reprise.
-/// Une application est mise de côté 5 s après `kAXErrorCannotComplete` (erreur rendue aussi en
-/// cas de délai dépassé). Pendant ce temps, aucun appel AX ne lui est envoyé et ses fenêtres
-/// gardent leur dernier état connu. Chaque chemin abandonne au premier échec pour ce pid :
-/// une application gelée coûte au plus un délai (0,5 s) par période de mise de côté.
+/// Quarantaine progressive (`5 s -> 15 s -> 30 s`) sur échecs consécutifs `.cannotComplete`,
+/// réinitialisée immédiatement dès qu'une notification ou lecture AX réussit (`markResponsive`).
+/// Pendant ce temps, aucun appel AX ne lui est envoyé et ses fenêtres gardent leur dernier état connu.
 public final class AXUnresponsiveApps: Sendable {
     public static let shared = AXUnresponsiveApps()
     public static let quarantineDuration: TimeInterval = 5
+    public static let progressiveQuarantineDurations: [TimeInterval] = [5, 15, 30]
     /// Grâce au lancement d'une app : un `.cannotComplete` rapide (< `slowCallThreshold`)
     /// signifie que son serveur AX finit de s'initialiser, pas qu'elle est gelée.
     public static let startupGraceDuration: TimeInterval = 4
@@ -343,6 +350,7 @@ public final class AXUnresponsiveApps: Sendable {
 
     private struct State: Sendable {
         var resumeAt: [pid_t: Date] = [:]
+        var consecutiveTimeouts: [pid_t: Int] = [:]
         var startupGraceUntil: [pid_t: Date] = [:]
         var responsivePIDs: Set<pid_t> = []
         /// Jetons des sondes `launchDateProvider` en cours par PID : `forget(pid)` n'invalide
@@ -384,16 +392,28 @@ public final class AXUnresponsiveApps: Sendable {
         }
     }
 
-    func markUnresponsive(_ pid: pid_t, duration: TimeInterval = AXUnresponsiveApps.quarantineDuration) {
-        let until = now().addingTimeInterval(duration)
-        state.withLock { $0.resumeAt[pid] = until }
+    func markUnresponsive(_ pid: pid_t, duration: TimeInterval? = nil) {
+        let current = now()
+        state.withLock { s in
+            let effective: TimeInterval
+            if let duration {
+                effective = duration
+            } else {
+                let count = (s.consecutiveTimeouts[pid] ?? 0) + 1
+                s.consecutiveTimeouts[pid] = count
+                let index = min(count - 1, Self.progressiveQuarantineDurations.count - 1)
+                effective = Self.progressiveQuarantineDurations[index]
+            }
+            s.resumeAt[pid] = current.addingTimeInterval(effective)
+        }
     }
 
     /// Sort immédiatement une application de quarantaine lorsqu'elle émet de nouveau un événement
-    /// AX vivant (Lot H) : évite jusqu'à 5 s d'échecs inutiles après reprise de réactivité. O(1).
+    /// AX vivant (Lot H) : évite jusqu'à 30 s d'échecs inutiles après reprise de réactivité. O(1).
     public func markResponsive(_ pid: pid_t) {
         state.withLock { s in
             s.resumeAt[pid] = nil
+            s.consecutiveTimeouts[pid] = nil
             s.startupGraceUntil[pid] = nil
             if s.responsivePIDs.count >= 512 { s.responsivePIDs.removeAll(keepingCapacity: true) }
             s.responsivePIDs.insert(pid)
@@ -404,6 +424,7 @@ public final class AXUnresponsiveApps: Sendable {
     public func forget(_ pid: pid_t) {
         state.withLock { s in
             s.resumeAt[pid] = nil
+            s.consecutiveTimeouts[pid] = nil
             s.startupGraceUntil[pid] = nil
             s.responsivePIDs.remove(pid)
             s.activeLaunchProbes[pid] = nil
@@ -411,15 +432,15 @@ public final class AXUnresponsiveApps: Sendable {
     }
 
     /// Enregistre le résultat d'un appel AX. Retourne vrai si l'appel a échoué par délai ou
-    /// absence de réponse : l'application est alors mise de côté et l'appelant doit abandonner.
-    /// Si l'app vient d'être lancée et a répondu immédiatement (`elapsed < slowCallThreshold`),
-    /// applique un backoff court (`0.2 s`) au lieu de la quarantaine complète de 5 s.
+    /// absence de réponse : l'application est alors mise de côté (quarantaine progressive 5 -> 15 -> 30 s)
+    /// et l'appelant doit abandonner. Si l'app vient d'être lancée et a répondu immédiatement
+    /// (`elapsed < slowCallThreshold`), applique un backoff court (`0.2 s`).
     @discardableResult
     func noteResult(_ error: AXError, pid: pid_t, elapsed: TimeInterval? = nil) -> Bool {
         guard error == .cannotComplete else { return false }
         let current = now()
         guard let elapsed, elapsed < Self.slowCallThreshold else {
-            markUnresponsive(pid, duration: Self.quarantineDuration)
+            markUnresponsive(pid)
             return true
         }
         enum FastProbe { case recorded, checkLaunchDate(UInt64) }
@@ -762,7 +783,7 @@ struct AXApplicationWindows: @unchecked Sendable {
         var raw: CFTypeRef?
         let callStart = CFAbsoluteTimeGetCurrent()
         let error = AXCallTimings.shared.measure(pid) {
-            AXUIElementCopyAttributeValue(AXMessaging.application(pid), kAXWindowsAttribute as CFString, &raw)
+            AXUIElementCopyAttributeValue(AXMessaging.applicationForObservation(pid), kAXWindowsAttribute as CFString, &raw)
         }
         let callElapsed = CFAbsoluteTimeGetCurrent() - callStart
         registry.noteResult(error, pid: pid, elapsed: callElapsed)
@@ -1551,7 +1572,7 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
         var rawFocused: CFTypeRef?
         let start = CFAbsoluteTimeGetCurrent()
         let error = AXCallTimings.shared.measure(pid) {
-            AXUIElementCopyAttributeValue(AXMessaging.application(pid), kAXFocusedWindowAttribute as CFString, &rawFocused)
+            AXUIElementCopyAttributeValue(AXMessaging.applicationForObservation(pid), kAXFocusedWindowAttribute as CFString, &rawFocused)
         }
         registry.noteResult(error, pid: pid, elapsed: CFAbsoluteTimeGetCurrent() - start)
         guard error == .success,

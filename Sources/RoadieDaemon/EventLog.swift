@@ -128,11 +128,87 @@ public extension RoadieEventEnvelope {
     }
 }
 
+/// File d'écriture asynchrone et regroupée en lots pour `EventLog` (0 I/O disque sur `@MainActor`).
+/// Chaque chemin regroupe jusqu'à `batchSize` lignes ou `flushDelay` avant un unique `FileLock` + `write(2)`.
+final class EventLogBatchWriter: Sendable {
+    static let shared = EventLogBatchWriter()
+    static let batchSize = 32
+    static let flushDelay: DispatchTimeInterval = .milliseconds(100)
+
+    private struct Batch: Sendable {
+        var data = Data()
+        var count = 0
+        var maxBytes: Int
+        var retainedBackups: Int
+        var scheduled = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: [URL: Batch]())
+    private let knownDirectories = OSAllocatedUnfairLock(initialState: Set<String>())
+    private let queue = DispatchQueue(label: "com.roadie.eventlog.writer", qos: .utility)
+
+    func enqueue(_ line: Data, to url: URL, maxBytes: Int, retainedBackups: Int) {
+        enum Action { case none, scheduleDelayed, flushNow }
+        let action: Action = state.withLock { batches in
+            var batch = batches[url] ?? Batch(maxBytes: maxBytes, retainedBackups: retainedBackups)
+            batch.data.append(line)
+            batch.count += 1
+            batch.maxBytes = maxBytes
+            batch.retainedBackups = retainedBackups
+            if batch.count >= Self.batchSize {
+                batch.scheduled = true
+                batches[url] = batch
+                return .flushNow
+            }
+            if !batch.scheduled {
+                batch.scheduled = true
+                batches[url] = batch
+                return .scheduleDelayed
+            }
+            batches[url] = batch
+            return .none
+        }
+        switch action {
+        case .none:
+            break
+        case .flushNow:
+            queue.async { [self] in self.drain(url: url) }
+        case .scheduleDelayed:
+            queue.asyncAfter(deadline: .now() + Self.flushDelay) { [self] in self.drain(url: url) }
+        }
+    }
+
+    func flushSync(url: URL? = nil) {
+        queue.sync {
+            if let url {
+                drain(url: url)
+            } else {
+                let urls = state.withLock { Array($0.keys) }
+                for target in urls { drain(url: target) }
+            }
+        }
+    }
+
+    func ensureDirectory(for url: URL) throws {
+        let dir = url.deletingLastPathComponent().path
+        if knownDirectories.withLock({ $0.contains(dir) }) { return }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        knownDirectories.withLock { _ = $0.insert(dir) }
+    }
+
+    private func drain(url: URL) {
+        guard let batch = state.withLock({ $0.removeValue(forKey: url) }), !batch.data.isEmpty else { return }
+        let log = EventLog(path: url.path, maxBytes: batch.maxBytes, retainedBackups: batch.retainedBackups, asyncBatching: false)
+        log.writeRawLocked(batch.data)
+    }
+}
+
 public struct EventLog: Sendable {
     private let url: URL
     private let maxBytes: Int
     private let retainedBackups: Int
     private let episodes: EpisodeContext
+    private let asyncBatching: Bool
     private static let jsonNewline = Data("\n".utf8)
     public static let defaultMaxBytes = 10 * 1024 * 1024
     public static let defaultRetainedBackups = 2
@@ -150,12 +226,23 @@ public struct EventLog: Sendable {
         path: String = Self.defaultPath(),
         maxBytes: Int = Self.defaultMaxBytes,
         retainedBackups: Int = Self.defaultRetainedBackups,
-        episodes: EpisodeContext = .shared
+        episodes: EpisodeContext = .shared,
+        asyncBatching: Bool? = nil
     ) {
         self.episodes = episodes
         self.url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath)
         self.maxBytes = max(1, maxBytes)
         self.retainedBackups = max(0, retainedBackups)
+        self.asyncBatching = asyncBatching ?? !TestEnvironment.isRunningTests
+    }
+
+    /// Vide de façon synchrone tous les lots d'événements en attente (arrêt propre, diagnostic).
+    public static func flushAll() {
+        EventLogBatchWriter.shared.flushSync(url: nil)
+    }
+
+    public func flush() {
+        EventLogBatchWriter.shared.flushSync(url: url)
     }
 
     public static func defaultPath() -> String {
@@ -176,17 +263,28 @@ public struct EventLog: Sendable {
         write(event)
     }
 
-    /// Sûr entre processus et entre threads (SPEC-016 T017) : la vérification de taille, la
-    /// rotation et l'ajout se font sous `FileLock` exclusif (`events.jsonl.lock`, un descripteur
-    /// par prise, donc valable aussi entre threads), et la ligne complète part en un seul
-    /// `write(2)` sur un descripteur `O_APPEND` : aucune ligne coupée ni entrelacée.
+    /// Sûr entre processus et entre threads (SPEC-016 T017) : en production, regroupe en lots
+    /// asynchrones hors `@MainActor` ; en test, écrit immédiatement. La rotation et le `write(2)`
+    /// restent protégés par `FileLock` exclusif sur un descripteur `O_APPEND`.
     private func write<T: Encodable>(_ value: T) {
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let line = try Self.encoder.encode(value) + Self.jsonNewline
+            if asyncBatching {
+                EventLogBatchWriter.shared.enqueue(line, to: url, maxBytes: maxBytes, retainedBackups: retainedBackups)
+            } else {
+                writeRawLocked(line)
+            }
+        } catch {
+            fputs("roadie: failed to write event log: \(error)\n", stderr)
+        }
+    }
+
+    fileprivate func writeRawLocked(_ payload: Data) {
+        do {
+            try EventLogBatchWriter.shared.ensureDirectory(for: url)
             try FileLock.withLock(path: FileLock.lockPath(for: url), mode: .exclusive) {
-                rotateIfNeededLocked(incomingBytes: line.count)
-                try appendLocked(line)
+                rotateIfNeededLocked(incomingBytes: payload.count)
+                try appendLocked(payload)
             }
         } catch {
             fputs("roadie: failed to write event log: \(error)\n", stderr)
@@ -204,6 +302,7 @@ public struct EventLog: Sendable {
     /// O(n) en temps et mémoire, n = octets lus : chaque bloc est compté une fois,
     /// puis assemblé une fois dans l'ordre du fichier.
     public func tail(limit: Int = 20) -> [String] {
+        EventLogBatchWriter.shared.flushSync(url: url)
         let limit = max(1, limit)
         guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? handle.close() }
