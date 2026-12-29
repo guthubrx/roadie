@@ -168,4 +168,45 @@ struct Spec177HighLoadArchitectureTests {
         let ordered = FrameTransitionRuntime.prioritizeIncomingBeforeHiding(commands)
         #expect(ordered.map(\.window.id) == [w2.id, w1.id, w3.id])
     }
+
+    @Test
+    @MainActor
+    func switcherCommandEscapeConsumesKeyAndCancelsWithoutSwitchingWindow() {
+        #expect(WindowSwitcherHotkeyRegistry.shouldConsumeEscape(keyCode: 53, escapeHeld: true))
+        #expect(!WindowSwitcherHotkeyRegistry.shouldConsumeEscape(keyCode: 53, escapeHeld: false))
+        #expect(!WindowSwitcherHotkeyRegistry.shouldConsumeEscape(keyCode: 48, escapeHeld: true))
+
+        let cmdVariants = WindowSwitcherHotkeyRegistry.escapeCarbonModifierVariants(for: [.command])
+        #expect(cmdVariants.contains(0))
+        #expect(cmdVariants.contains(WindowSwitcherHotkey.carbonModifiers([.command])))
+        #expect(cmdVariants.contains(WindowSwitcherHotkey.carbonModifiers([.command, .shift])))
+
+        // Session ouverte en maintenant Cmd : handleEscape() ferme sans activer aucune fenêtre.
+        final class FocusCountingWriter: WindowFrameWriting, @unchecked Sendable {
+            let focusCalls = OSAllocatedUnfairLock(initialState: 0)
+            func setFrame(_ frame: CGRect, of window: WindowSnapshot) -> CGRect? { frame }
+            func setFrames(_ updates: [WindowFrameUpdate]) -> [WindowID: CGRect?] { [:] }
+            func readFrame(of window: WindowSnapshot) -> CGRect? { window.frame.cgRect }
+            func focus(_ window: WindowSnapshot) -> Bool {
+                focusCalls.withLock { $0 += 1 }
+                return true
+            }
+        }
+        let writer = FocusCountingWriter()
+        let service = SnapshotService(
+            provider: PowerUserProvider(windows: [powerWindow(1, x: 0), powerWindow(2, x: 500)]),
+            frameWriter: writer,
+            config: RoadieConfig(),
+            intentStore: LayoutIntentStore(path: tempPath("177-esc-intents")),
+            stageStore: StageStore(path: tempPath("177-esc-stages")),
+            events: EventLog(path: tempPath("177-esc-events")),
+            persistStateChanges: false
+        )
+        let controller = WindowSwitcherController(service: service)
+        controller.cycle(profileID: nil, backwards: false, hold: "cmd")
+        controller.handleEscape()
+        // Aucun changement de fenêtre après annulation, même si accept() est invoqué ensuite.
+        controller.accept()
+        #expect(writer.focusCalls.withLock { $0 } == 0)
+    }
 }

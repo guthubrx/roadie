@@ -111,6 +111,7 @@ struct WindowSwitcherHotkeyPlan: Equatable, Sendable {
 @MainActor
 final class WindowSwitcherHotkeyRegistry {
     static let escapeID: UInt32 = 1000
+    nonisolated static let escapeKeyCode: UInt32 = 53
     private static let signature = OSType(0x5244_5357) // 'RDSW'
 
     /// `⌘Tab` / `⌘⇧Tab` est réservé par WindowServer/Dock : Carbon seul ne peut pas le consommer.
@@ -128,16 +129,38 @@ final class WindowSwitcherHotkeyRegistry {
         return entries.first { $0.hotkey.keyCode == keyCode && $0.hotkey.modifiers == held }
     }
 
+    /// Consomme Échap (seul ou avec modificateurs maintenus, ex. `⌘Échap` pendant `⌘Tab`)
+    /// tant qu'une session du sélecteur est active.
+    nonisolated static func shouldConsumeEscape(keyCode: UInt32, escapeHeld: Bool) -> Bool {
+        escapeHeld && keyCode == escapeKeyCode
+    }
+
+    /// Variantes de modificateurs Carbon pour Échap : nu, avec les modificateurs de la session,
+    /// et avec Maj en plus (cycle inverse).
+    static func escapeCarbonModifierVariants(for modifiers: Set<WindowSwitcherModifier>) -> [UInt32] {
+        var variants: [UInt32] = [0]
+        if !modifiers.isEmpty {
+            let held = WindowSwitcherHotkey.carbonModifiers(modifiers)
+            if !variants.contains(held) { variants.append(held) }
+            if !modifiers.contains(.shift) {
+                let withShift = WindowSwitcherHotkey.carbonModifiers(modifiers.union([.shift]))
+                if !variants.contains(withShift) { variants.append(withShift) }
+            }
+        }
+        return variants
+    }
+
     private let onPress: @MainActor (_ profileID: String, _ backwards: Bool) -> Void
     private let onEscape: @MainActor () -> Void
     private let events: EventLog
     private var refs: [EventHotKeyRef] = []
-    private var escapeRef: EventHotKeyRef?
+    private var escapeRefs: [EventHotKeyRef] = []
     private var handlerRef: EventHandlerRef?
     private var entries: [WindowSwitcherHotkeyPlan.Entry] = []
     private struct TapState: @unchecked Sendable {
         var entries: [WindowSwitcherHotkeyPlan.Entry] = []
         var tap: CFMachPort?
+        var escapeHeld = false
     }
 
     private let tapState = OSAllocatedUnfairLock(initialState: TapState())
@@ -238,16 +261,18 @@ final class WindowSwitcherHotkeyRegistry {
         Self.publishStatus()
     }
 
-    /// Escape est retenu seulement pendant une session ouverte, puis relâché.
-    func holdEscape(_ active: Bool) {
-        if active, escapeRef == nil {
+    /// Escape (seul ou avec les modificateurs tenus, ex. `⌘Échap` pendant `⌘Tab`) est retenu
+    /// seulement pendant une session ouverte, puis relâché.
+    func holdEscape(_ active: Bool, modifiers: Set<WindowSwitcherModifier> = []) {
+        tapState.withLock { $0.escapeHeld = active }
+        escapeRefs.forEach { UnregisterEventHotKey($0) }
+        escapeRefs = []
+        guard active else { return }
+        for (index, carbonMods) in Self.escapeCarbonModifierVariants(for: modifiers).enumerated() {
             var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: Self.signature, id: Self.escapeID)
-            let status = RegisterEventHotKey(53, 0, id, GetApplicationEventTarget(), 0, &ref)
-            if status == noErr { escapeRef = ref }
-        } else if !active, let escapeRef {
-            UnregisterEventHotKey(escapeRef)
-            self.escapeRef = nil
+            let id = EventHotKeyID(signature: Self.signature, id: Self.escapeID + UInt32(index))
+            let status = RegisterEventHotKey(Self.escapeKeyCode, carbonMods, id, GetApplicationEventTarget(), 0, &ref)
+            if status == noErr, let ref { escapeRefs.append(ref) }
         }
     }
 
@@ -335,7 +360,13 @@ final class WindowSwitcherHotkeyRegistry {
         }
         guard type == .keyDown else { return false }
         let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-        let snapshot = tapState.withLock { $0.entries }
+        let (snapshot, escapeHeld) = tapState.withLock { ($0.entries, $0.escapeHeld) }
+        if Self.shouldConsumeEscape(keyCode: keyCode, escapeHeld: escapeHeld) {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.onEscape() }
+            }
+            return true
+        }
         guard let match = Self.matchTapEntry(keyCode: keyCode, flags: event.flags, in: snapshot) else {
             return false
         }
@@ -367,7 +398,7 @@ final class WindowSwitcherHotkeyRegistry {
     }
 
     private func dispatch(id: UInt32) {
-        if id == Self.escapeID {
+        if id >= Self.escapeID {
             onEscape()
             return
         }

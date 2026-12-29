@@ -184,7 +184,7 @@ public final class WindowSwitcherController {
         hotkeys = WindowSwitcherHotkeyRegistry(
             events: events,
             onPress: { [weak self] profileID, backwards in self?.hotkeyPressed(profileID: profileID, backwards: backwards) },
-            onEscape: { [weak self] in self?.session?.panel?.escape() }
+            onEscape: { [weak self] in self?.handleEscape() }
         )
         applyHotkeys()
         settingsObserver = NotificationCenter.default.addObserver(
@@ -237,6 +237,21 @@ public final class WindowSwitcherController {
         close(session)
     }
 
+    /// Annulation par Échap (y compris `⌘Échap` en maintenant `⌘` pendant `⌘Tab`) :
+    /// si le modificateur de navigation est encore tenu, ferme immédiatement sans changer de fenêtre.
+    func handleEscape() {
+        guard let session else { return }
+        if session.state.held {
+            cancel()
+            return
+        }
+        if let panel = session.panel {
+            panel.escape()
+        } else {
+            cancel()
+        }
+    }
+
     private func applyHotkeys() {
         let config = ConfigReloadService.shared.currentConfig().switcher
         let requests = config.enabled
@@ -253,7 +268,7 @@ public final class WindowSwitcherController {
             current.panel?.actionKeysEnabled = config.actionKeysEnabled
             current.panel?.configure(profile: profile, navigationModifiers: current.required)
             current.model?.configure(profile: profile, excludedBundles: config.excludedBundles)
-            hotkeys?.holdEscape(true)
+            hotkeys?.holdEscape(true, modifiers: current.required)
             refresh(current)
         }
     }
@@ -287,7 +302,7 @@ public final class WindowSwitcherController {
         let newSession = WindowSwitcherSession(id: nextSessionID, profile: profile, config: config, required: required, state: state)
         newSession.shiftTap = SwitcherShiftTap(initiallyDown: held.contains(.shift))
         session = newSession
-        hotkeys?.holdEscape(true)
+        hotkeys?.holdEscape(true, modifiers: required)
 
         let panel = WindowSwitcherPanel(appearance: newSession.appearance)
         panel.actionKeysEnabled = config.actionKeysEnabled
