@@ -151,4 +151,48 @@ struct Spec178UltraResponsivenessTests {
         #expect(!WindowSwitcherController.shouldPresentImmediatelyFromCache(isRunningTests: false, provisionalCount: 0))
         #expect(!WindowSwitcherController.shouldPresentImmediatelyFromCache(isRunningTests: true, provisionalCount: 3))
     }
+
+    @Test
+    @MainActor
+    func asyncSwitcherActivationFailureNeverLeavesZombieSessionOrBlocksReopen() {
+        let service = SnapshotService(
+            provider: PowerUserProvider(windows: [powerWindow(1, x: 0), powerWindow(2, x: 500)]),
+            config: RoadieConfig(),
+            intentStore: LayoutIntentStore(path: tempPath("178-zombie-intents")),
+            stageStore: StageStore(path: tempPath("178-zombie-stages")),
+            events: EventLog(path: tempPath("178-zombie-events")),
+            persistStateChanges: false
+        )
+        let controller = WindowSwitcherController(service: service)
+        defer { controller.stop() }
+
+        // 1. Un échec `context changed` après fermeture ne rouvre pas et ne laisse aucune session fantôme.
+        controller.handleAsyncActivationResult(
+            .failure("switcher activate: context changed, retry selection"),
+            profileID: "default",
+            windowID: WindowID(rawValue: 2)
+        )
+        #expect(!controller.hasAnySession)
+        // Une ouverture ultérieure fonctionne immédiatement.
+        controller.cycle(profileID: nil, backwards: false, hold: "cmd")
+        #expect(controller.hasActiveLiveSession)
+        controller.handleEscape()
+        #expect(!controller.hasAnySession)
+
+        // 2. Un vrai échec d'activation rouvre une session complète (panneau + annulation fonctionnelle),
+        //    jamais une ancienne session fermée avec `panel == nil`.
+        controller.handleAsyncActivationResult(
+            .failure("switcher activate: window refused"),
+            profileID: "default",
+            windowID: WindowID(rawValue: 2)
+        )
+        #expect(!controller.hasAnySession || controller.hasActiveLiveSession)
+        controller.cancel()
+        #expect(!controller.hasAnySession)
+        // Et un nouveau cycle reste parfaitement ouvrable ensuite.
+        controller.cycle(profileID: nil, backwards: false, hold: "cmd")
+        #expect(controller.hasActiveLiveSession)
+        controller.cancel()
+        #expect(!controller.hasAnySession)
+    }
 }

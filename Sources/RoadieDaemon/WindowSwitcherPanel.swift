@@ -519,6 +519,9 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
 
     /// Réinitialise l'état transitoire d'un panneau conservé en mémoire entre deux ouvertures `⌘Tab` (Spec 178).
     func prepareForReuse(appearance: WindowSwitcherAppearance) {
+        EffectAnimator.shared.cancel("visibility-\(windowNumber)")
+        alphaValue = 1
+        ignoresMouseEvents = false
         switcherAppearance = appearance
         activeScopeFilter = nil
         selectedWindowID = nil

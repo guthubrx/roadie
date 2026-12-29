@@ -169,6 +169,8 @@ public final class WindowSwitcherController {
     private var session: WindowSwitcherSession?
     private var reusablePanel: WindowSwitcherPanel?
     private var nextSessionID = 0
+    var hasAnySession: Bool { session != nil }
+    var hasActiveLiveSession: Bool { session?.panel != nil }
 
     public convenience init(service: SnapshotService = SnapshotService()) {
         self.init(service: service, thumbnails: RailThumbnailStore.shared, events: EventLog())
@@ -221,12 +223,16 @@ public final class WindowSwitcherController {
     /// Déclenchement externe : BTT/Karabiner garde le raccourci, Roadie suit seulement le relâchement.
     public func cycle(profileID: String? = nil, backwards: Bool = false, hold: String = "cmd") {
         if let session {
-            guard profileID == nil || profileID == session.profile.id else { return }
-            advance(backwards: backwards)
-        } else {
-            let required = Set(hold.split(separator: "+").compactMap { WindowSwitcherHotkey.modifier(named: String($0)) })
-            beginSession(profileID: profileID, fromHotkey: true, backwards: backwards, externalModifiers: required)
+            if session.panel == nil {
+                close(session)
+            } else {
+                guard profileID == nil || profileID == session.profile.id else { return }
+                advance(backwards: backwards)
+                return
+            }
         }
+        let required = Set(hold.split(separator: "+").compactMap { WindowSwitcherHotkey.modifier(named: String($0)) })
+        beginSession(profileID: profileID, fromHotkey: true, backwards: backwards, externalModifiers: required)
     }
 
     public func accept() {
@@ -278,9 +284,13 @@ public final class WindowSwitcherController {
 
     private func hotkeyPressed(profileID: String, backwards: Bool) {
         if let session {
-            guard session.profile.id == profileID else { return }
-            advance(backwards: backwards)
-            return
+            if session.panel == nil {
+                close(session)
+            } else {
+                guard session.profile.id == profileID else { return }
+                advance(backwards: backwards)
+                return
+            }
         }
         beginSession(profileID: profileID, fromHotkey: true, backwards: backwards)
     }
@@ -642,11 +652,40 @@ public final class WindowSwitcherController {
     }
 
     private func recoverAfterFailure(_ session: WindowSwitcherSession, message: String = WindowSwitcherPanel.actionRefused) {
+        guard session.panel != nil else {
+            // Garde d'invariant : ne jamais conserver une session déjà démontée (`panel == nil`).
+            if self.session === session { self.session = nil }
+            return
+        }
         session.state.recoverAfterFailure()
         session.actionError = message
         session.panelVisible = false
         presentPanel(session)
         reload(sessionID: session.id)
+    }
+
+    /// Reprise propre après un échec d'activation asynchrone survenu après `close(session)` :
+    /// crée une nouvelle session complète (panneau + moniteurs + Échap) au lieu de ressusciter la session fermée.
+    /// Les dépassements de génération (`context changed` / `superseded`) ne rouvrent pas le sélecteur.
+    func handleAsyncActivationResult(
+        _ result: WindowCommandResult,
+        profileID: String,
+        windowID: WindowID
+    ) {
+        events.append(RoadieEvent(
+            type: "switcher.activate",
+            details: ["window": "\(windowID)", "changed": "\(result.changed)", "message": result.message]
+        ))
+        guard result.outcome == .failed, self.session == nil else { return }
+        let lower = result.message.lowercased()
+        if lower.contains("context changed") || lower.contains("superseded") {
+            return
+        }
+        beginSession(profileID: profileID, fromHotkey: false, backwards: false)
+        if let reopened = self.session {
+            reopened.actionError = WindowSwitcherPanel.activationFailed
+            refresh(reopened)
+        }
     }
 
     private func reload(sessionID: Int) {
@@ -686,18 +725,13 @@ public final class WindowSwitcherController {
             // Spec 177 + 178 : ferme immédiatement la session UI (`self.session = nil`, relâche Échap)
             // pour accepter un nouveau ⌘Tab sans attente, et déporte l'activation AX/focus hors `@MainActor`.
             let switcher = self.switcher
-            let events = self.events
+            let profileID = session.profile.id
+            let windowID = entry.window.id
             close(session)
             Task.detached(priority: .userInitiated) {
                 let result = switcher.activate(entry)
                 await MainActor.run { [weak self] in
-                    events.append(RoadieEvent(
-                        type: "switcher.activate",
-                        details: ["window": "\(entry.window.id)", "changed": "\(result.changed)", "message": result.message]
-                    ))
-                    guard let self, result.outcome == .failed, self.session == nil else { return }
-                    self.session = session
-                    self.recoverAfterFailure(session, message: WindowSwitcherPanel.activationFailed)
+                    self?.handleAsyncActivationResult(result, profileID: profileID, windowID: windowID)
                 }
             }
             return
