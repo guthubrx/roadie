@@ -52,9 +52,13 @@ public enum WindowSwitcherWindowAccess {
         for entry in windows.entries {
             guard let id = entry.id, required.contains(id) else { continue }
             guard let values = readStateAttributes(entry.element, pid: pid) else { continue }
-            result[WindowID(rawValue: id)] = parseState(
+            let state = parseState(
                 values: values, appName: appName, isHidden: isHidden, hasApp: hasApp
             )
+            if state.isFullscreen {
+                AXWindowIndexCache.shared.rememberFullscreen(pid: pid, id: id, element: entry.element)
+            }
+            result[WindowID(rawValue: id)] = state
         }
         for id in required where result[WindowID(rawValue: id)] == nil {
             result[WindowID(rawValue: id)] = WindowSwitcherAXState(

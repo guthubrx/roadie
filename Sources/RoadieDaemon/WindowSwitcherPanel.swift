@@ -588,6 +588,10 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         relayout()
     }
 
+    static var activationFailed: String {
+        tr("Impossible d’afficher cette fenêtre. Réessayez.", "Could not show this window. Try again.")
+    }
+
     static var actionRefused: String {
         tr("Action refusée par l’application. Réessayez ou choisissez une autre fenêtre.",
            "The app refused the action. Try again or choose another window.")

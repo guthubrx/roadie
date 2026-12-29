@@ -931,6 +931,22 @@ final class AXWindowIndexCache: @unchecked Sendable {
         self.now = now
     }
 
+    // kAXWindows perd les fenêtres des autres espaces. Conserver seulement les derniers
+    // pleins écrans observés, hors de l'index de placement. Revalider avant toute écriture.
+    private var fullscreen: [(pid: pid_t, id: CGWindowID, element: AXUIElement)] = []
+
+    func rememberFullscreen(pid: pid_t, id: CGWindowID, element: AXUIElement) {
+        lock.withLock {
+            fullscreen.removeAll { $0.id == id }
+            fullscreen.append((pid, id, element))
+            if fullscreen.count > 32 { fullscreen.removeFirst() }
+        }
+    }
+
+    func fullscreenElement(pid: pid_t, id: CGWindowID) -> AXUIElement? {
+        lock.withLock { fullscreen.first { $0.pid == pid && $0.id == id }?.element }
+    }
+
     func beginSnapshot() -> UInt64 {
         lock.withLock {
             clock &+= 1
@@ -1512,6 +1528,9 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
         }
         guard let reading = Self.readVolatile(element, pid: pid) else { return lastKnown }
 
+        if reading.isNativeFullscreen == true {
+            AXWindowIndexCache.shared.rememberFullscreen(pid: pid, id: id, element: element)
+        }
         let cached = cache.stableAttributes(for: id, ttl: cacheTTL)
         let fresh = cached == nil ? Self.readStable(element, pid: pid) : nil
         guard let stable = cached ?? fresh ?? lastKnown?.stable else { return nil }
@@ -1912,17 +1931,19 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
         return focus(element, pid: window.pid)
     }
 
-    /// Fenêtre d'un autre espace macOS (session 106). Depuis un plein écran natif, AX ne liste pas les
-    /// fenêtres du bureau ordinaire, et inversement. `activate()` et la mise au premier plan SkyLight
-    /// laissent macOS sur place (relevés du 28 octobre 2026). Deux étapes, chacune suivie d'une attente
-    /// qu'AX liste la fenêtre :
-    /// 1. ouverture par LaunchServices, celle du Dock : bascule sur l'espace de l'application, sauf si
-    ///    elle a déjà une fenêtre sur l'espace affiché (réglage « passer à un espace… » actif) ;
-    /// 2. élément AX obtenu par jeton distant, puis focus et AXRaise sur la fenêtre elle-même (AltTab).
+    /// Rejoindre la fenêtre elle-même avant de solliciter LaunchServices. Rouvrir l'application
+    /// peut laisser macOS sur place si une autre de ses fenêtres occupe déjà cet espace.
     public func focusOnOtherSpace(_ window: WindowSnapshot, timeout: TimeInterval) -> SpaceFocusOutcome {
         focusOnOtherSpace(
             window,
             timeout: timeout,
+            retainedWindow: {
+                let current = windowIndex.windows(for: window.pid)?.element(id: window.id.rawValue)
+                guard let element = current ?? windowIndex.fullscreenElement(pid: window.pid, id: window.id.rawValue),
+                      matches(element, window: window) else { return nil }
+                return element
+            },
+            isFocused: { isFrontmostWindow(window) },
             openApplication: { pid in
                 guard let url = NSRunningApplication(processIdentifier: pid)?.bundleURL else { return false }
                 let configuration = NSWorkspace.OpenConfiguration()
@@ -1936,9 +1957,38 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
         )
     }
 
+    // NSRunningApplication.isActive peut rester figé jusqu'au prochain tour de la boucle
+    // principale. Lire ensemble le premier plan et la fenêtre active pendant la transition.
+    private func isFrontmostWindow(_ window: WindowSnapshot) -> Bool {
+        guard !registry.isQuarantined(window.pid) else { return false }
+        let start = CFAbsoluteTimeGetCurrent()
+        let (error, values) = io.values(of: [kAXFrontmostAttribute, kAXFocusedWindowAttribute],
+                                        on: AXMessaging.applicationForObservation(window.pid))
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        guard !registry.noteResult(error, pid: window.pid, elapsed: elapsed), error == .success,
+              !AXReadValue.noteEmbeddedErrors(in: values, pid: window.pid, registry: registry, elapsed: elapsed),
+              values.count == 2, AXReadValue.flag(values[0]) == true,
+              CFGetTypeID(values[1]) == AXUIElementGetTypeID(),
+              matches(values[1] as! AXUIElement, window: window),
+              let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.id.rawValue) as? [[String: Any]],
+              let row = rows.first else { return false }
+        return (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window.id.rawValue
+            && (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.pid
+            && (row[kCGWindowIsOnscreen as String] as? Bool) == true
+    }
+
+    private func matches(_ element: AXUIElement, window: WindowSnapshot) -> Bool {
+        var pid: pid_t = 0
+        var id = CGWindowID()
+        return AXUIElementGetPid(element, &pid) == .success && pid == window.pid
+            && AXUIElementGetWindowID(element, &id) == .success && id == window.id.rawValue
+    }
+
     func focusOnOtherSpace(
         _ window: WindowSnapshot,
         timeout: TimeInterval,
+        retainedWindow: () -> AXUIElement? = { nil },
+        isFocused: () -> Bool,
         openApplication: (pid_t) -> Bool,
         remoteWindow: (pid_t, CGWindowID) -> AXUIElement?,
         makeKey: (pid_t, CGWindowID) -> Bool,
@@ -1951,32 +2001,44 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
             return outcome
         }
         func reached(until deadline: TimeInterval) -> Bool {
-            repeat {
+            while now().timeIntervalSince(start) < deadline && !registry.isQuarantined(window.pid) {
                 sleep(0.05)
+                if isFocused() { return true }
+                guard !registry.isQuarantined(window.pid) else { return false }
+                // Ni le titre ni le cadre ne distinguent deux fenêtres de la même application.
                 windowIndex.invalidate(pid: window.pid)
-                var windows: PIDWindows?
-                if let element = element(pid: window.pid, id: window.id, title: window.title, frame: window.frame, windows: &windows),
-                   focus(element, pid: window.pid) {
-                    outcome.focused = true
-                    return true
-                }
-            } while now().timeIntervalSince(start) < deadline
+                if let element = enumerateWindows(pid: window.pid).index?.element(id: window.id.rawValue),
+                   focus(element, pid: window.pid), isFocused() { return true }
+            }
             return false
         }
+        guard !registry.isQuarantined(window.pid), timeout > 0 else { return finished() }
+        if isFocused() {
+            outcome.focused = true
+            return finished()
+        }
+        guard !registry.isQuarantined(window.pid) else { return finished() }
+        if let retained = retainedWindow() {
+            AXMessaging.configure(retained)
+            _ = focus(retained, pid: window.pid)
+            outcome.focused = reached(until: timeout / 3)
+            if outcome.focused { return finished() }
+        }
+        guard !registry.isQuarantined(window.pid), now().timeIntervalSince(start) < timeout else { return finished() }
         if openApplication(window.pid) {
             outcome.opened = true
-            if reached(until: timeout / 2) { return finished() }
+            outcome.focused = reached(until: timeout / 2)
+            if outcome.focused { return finished() }
         }
-        if let remote = remoteWindow(window.pid, CGWindowID(window.id.rawValue)) {
+        guard !registry.isQuarantined(window.pid), now().timeIntervalSince(start) < timeout else { return finished() }
+        if let remote = remoteWindow(window.pid, window.id.rawValue) {
             AXMessaging.configure(remote)
             outcome.remote = true
             _ = focus(remote, pid: window.pid)
-            _ = reached(until: timeout)
-            return finished()
+        } else {
+            _ = makeKey(window.pid, window.id.rawValue)
         }
-        if makeKey(window.pid, CGWindowID(window.id.rawValue)) {
-            _ = reached(until: timeout)
-        }
+        outcome.focused = reached(until: timeout)
         return finished()
     }
 

@@ -764,28 +764,39 @@ public struct StageCommandService {
     ) -> StageCommandResult {
         let startedAt = Date()
         let snapshot = service.snapshot(followFocus: false)
-        let focusedLiveWindow = snapshot.windows
-            .first { $0.window.id == windowID }
-            .map { service.focus($0.window) } ?? false
-        var state = store.state()
-        let member = state
-            .scope(displayID: displayID)
-            .stages
-            .first { $0.id == stageID }?
-            .members
-            .first { $0.windowID == windowID }
+        let state = store.state()
+        let live = snapshot.windows.first { $0.window.id == windowID }?.window
+        guard let owner = state.stageScope(for: windowID), owner.displayID == displayID, owner.stageID == stageID,
+              let member = state.scopes.first(where: { $0.displayID == displayID && $0.desktopID == owner.desktopID })?
+                  .stages.first(where: { $0.id == stageID })?.members.first(where: { $0.windowID == windowID }),
+              member.bundleID == bundleID, member.confirmedClosedAt == nil,
+              live?.bundleID == nil || live?.bundleID == bundleID else {
+            return .failure("native fullscreen focus: owner changed")
+        }
+        if member.pid != nil {
+            guard let target = live ?? member.offscreenWindow(in: snapshot.existingWindowPIDs ?? [:]),
+                  target.matchesOwner(bundleID: bundleID, pid: member.pid) else {
+                return .failure("native fullscreen focus: window unavailable")
+            }
+            let outcome = service.focusOnOtherSpace(target)
+            events.append(RoadieEvent(type: "stage_native_fullscreen_focus", scope: owner, details: [
+                "windowID": String(windowID.rawValue), "bundleID": bundleID,
+                "focused": String(outcome.focused), "opened": String(outcome.opened),
+                "remote": String(outcome.remote), "durationMs": formatMs(elapsedMs(since: startedAt))
+            ]))
+            return outcome.focused ? StageCommandResult(message: "native fullscreen focus: focused", changed: true)
+                : .failure("native fullscreen focus: not confirmed")
+        }
+        // Les anciens fichiers ne contiennent pas le processus propriétaire.
+        let focusedLiveWindow = live.map { service.focus($0) } ?? false
         let focusedApplicationWindow = focusedLiveWindow ? false : service.focusApplicationWindow(
             bundleID: bundleID,
             windowID: windowID,
-            title: member?.title ?? "",
-            frame: member?.frame ?? Rect(x: 0, y: 0, width: 0, height: 0)
+            title: member.title,
+            frame: member.frame
         )
         let activatedApplication = (focusedLiveWindow || focusedApplicationWindow) ? false : service.activateApplication(bundleID: bundleID)
-        events.append(RoadieEvent(type: "stage_native_fullscreen_focus", scope: StageScope(
-            displayID: displayID,
-            desktopID: store.state().currentDesktopID(for: displayID),
-            stageID: stageID
-        ), details: [
+        events.append(RoadieEvent(type: "stage_native_fullscreen_focus", scope: owner, details: [
             "windowID": String(windowID.rawValue),
             "bundleID": bundleID,
             "focusedLiveWindow": String(focusedLiveWindow),

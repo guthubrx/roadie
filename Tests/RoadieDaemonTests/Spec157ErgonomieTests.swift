@@ -34,6 +34,41 @@ struct Spec157ErgonomieTests {
         #expect(capped.overflow == 2)
     }
 
+    @MainActor
+    private func verifyIconDrag(_ card: StageCardView, at point: CGPoint, window: UInt32) throws {
+        let drag = try #require(card.dragPayload(at: point))
+        #expect(drag.windowID == WindowID(rawValue: window))
+        #expect(drag.sourceStageID == StageID(rawValue: "1"))
+        #expect(drag.grabUnit == CGPoint(x: 0.5, y: 0.5))
+        guard case let .focusStageWindow(stage, id, bundle) = drag.clickAction,
+              case let .focusStageWindow(clickStage, clickID, clickBundle) = card.action(at: point) else {
+            Issue.record("Un clic sans glisser doit activer la fenêtre de l’icône.")
+            return
+        }
+        #expect(stage == clickStage && id == clickID && bundle == clickBundle)
+        #expect(id == drag.windowID)
+    }
+
+    @Test @MainActor
+    func spec176MosaicIconOnlyDragsTheWindowSelectedByClick() throws {
+        let members = [UInt32(10), 12].map { id in
+            PersistentStageMember(windowID: WindowID(rawValue: id), bundleID: "com.apple.Safari",
+                                  title: "Safari", frame: Rect(x: 0, y: 0, width: 800, height: 600))
+        }
+        let stage = PersistentStage(id: StageID(rawValue: "1"), focusedWindowID: members[1].windowID, members: members)
+        var config = RailVisualConfig.load(settings: RailSettings.load(raw: ""))
+        config.mode = .mosaic
+        config.showAppIconsRow = true
+        config.stageLabel.enabled = false
+        let card = StageCardView(stage: stage, displayLabel: "1", isActive: true, accent: .systemGreen,
+                                 config: config, presentationStates: [:], thumbnails: [:], position: 1)
+        let layout = try #require(card.appIconsRowLayout())
+        #expect(layout.items.count == 1)
+        let item = try #require(layout.items.first)
+        let point = CGPoint(x: item.rect.midX, y: item.rect.midY)
+        try verifyIconDrag(card, at: point, window: item.member.windowID.rawValue)
+    }
+
     @Test
     @MainActor
     func appIconsRowSitsBelowPreviewFollowsPerspectiveAndRoutesClickToAppWindow() throws {
@@ -84,7 +119,7 @@ struct Spec157ErgonomieTests {
         if let first = stackedLayout.iconRects.first, let second = stackedLayout.iconRects.last {
             #expect(second.minX > first.maxX)
             let clickSecond = CGPoint(x: second.midX, y: second.midY)
-            #expect(cardOn.dragPayload(at: clickSecond) == nil)
+            try verifyIconDrag(cardOn, at: clickSecond, window: 11)
             if case .focusStageWindow(let sID, let wID, let bID) = cardOn.action(at: clickSecond) {
                 #expect(sID == StageID(rawValue: "1"))
                 #expect(wID == WindowID(rawValue: 11))
@@ -117,7 +152,7 @@ struct Spec157ErgonomieTests {
         #expect(secondLocal.height == 26)
         #expect(secondLocal.width > secondLocal.height)
         let projectedClick = CGPoint(x: secondLocal.midX, y: secondLocal.midY).applying(parallaxLayout.transform)
-        #expect(parallaxCard.dragPayload(at: projectedClick) == nil)
+        try verifyIconDrag(parallaxCard, at: projectedClick, window: 11)
         if case .focusStageWindow(let sID, let wID, let bID) = parallaxCard.action(at: projectedClick) {
             #expect(sID == StageID(rawValue: "1"))
             #expect(wID == WindowID(rawValue: 11))

@@ -1024,6 +1024,52 @@ extension AXWindowFrameWriterTests {
         #expect(f.io.frameWrites == ["set AXPosition"])
     }
 
+    @Test func spec176FullscreenCanReturnWithoutReopeningTheApp() throws {
+        let f = WriterFixture()
+        let element = AXUIElementCreateApplication(881)
+        f.cache.rememberFullscreen(pid: 88, id: 881, element: element)
+        f.cache.invalidate(pid: 88)
+        #expect(f.cache.fullscreenElement(pid: 89, id: 881) == nil)
+        #expect(f.cache.windows(for: 88) == nil)
+        let retained = try #require(f.cache.fullscreenElement(pid: 88, id: 881))
+        let outcome = f.writer.focusOnOtherSpace(
+            window(881, pid: 88), timeout: 0.6, retainedWindow: { retained },
+            isFocused: { f.io.calls.contains("action AXRaise") },
+            openApplication: { _ in Issue.record("Ouverture superflue"); return true },
+            remoteWindow: { _, _ in nil }, makeKey: { _, _ in false },
+            sleep: { f.clock.advance($0) }
+        )
+        #expect(outcome.focused && !outcome.opened)
+        #expect(f.io.enumerations == 0)
+    }
+
+    @Test func spec176SuccessfulRaiseWithoutVisibleFocusIsNotASwitch() {
+        let f = WriterFixture()
+        f.io.windows[88] = index(pid: 88, ids: [881])
+        let result = f.writer.focusOnOtherSpace(
+            window(881, pid: 88), timeout: 0.4, isFocused: { false },
+            openApplication: { _ in true }, remoteWindow: { _, _ in nil },
+            makeKey: { _, _ in true }, sleep: { f.clock.advance($0) }
+        )
+        #expect(f.io.calls.contains("action AXRaise"))
+        #expect(!result.focused)
+        #expect(result.waitedMs <= 451)
+    }
+
+    @Test func spec176OtherSpaceRejectsIdenticalSibling() {
+        let f = WriterFixture()
+        let target = window(881, pid: 88)
+        f.io.windows[88] = index(pid: 88, ids: [882])
+        f.io.readBack = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let outcome = f.writer.focusOnOtherSpace(
+            target, timeout: 0.4, isFocused: { false }, openApplication: { _ in true },
+            remoteWindow: { _, _ in nil }, makeKey: { _, _ in false },
+            sleep: { f.clock.advance($0) }
+        )
+        #expect(!outcome.focused)
+        #expect(!f.io.calls.contains("set AXFocusedWindow"))
+    }
+
     @Test func spec159FocusOnOtherSpaceRetriesFailedFocusAndFallsBackToMakeKey() {
         let f = WriterFixture()
         let pid: pid_t = 88
@@ -1035,6 +1081,7 @@ extension AXWindowFrameWriterTests {
         var sleeps = 0
         let first = f.writer.focusOnOtherSpace(
             target, timeout: 0.4,
+            isFocused: { f.io.calls.filter { $0 == "action AXRaise" }.count >= 2 },
             openApplication: { _ in true },
             remoteWindow: { _, _ in nil },
             makeKey: { _, _ in false },
@@ -1054,6 +1101,7 @@ extension AXWindowFrameWriterTests {
         var makeKeyCalled = false
         let second = f2.writer.focusOnOtherSpace(
             target, timeout: 0.4,
+            isFocused: { f2.io.calls.contains("action AXRaise") },
             openApplication: { _ in true },
             remoteWindow: { _, _ in nil },
             makeKey: { _, id in
