@@ -290,12 +290,7 @@ final class StageCardView: NSControl {
     // Clic sur le fond de la carte : activer la stage. Un clic sur l'aperçu d'une fenêtre passe par `dragPayload`
     // (qui porte l'action de focus d'un plein écran natif) ; le fond ne doit jamais viser une fenêtre précise.
     func action(at point: CGPoint) -> RailAction? {
-        if let member = appIconMember(at: point) {
-            if presentationState(for: member) == .nativeFullscreen {
-                return nativeFullscreenFocusAction(for: member)
-            }
-            return .focusStageWindow(stageID, member.windowID, member.bundleID)
-        }
+        if let member = appIconMember(at: point) { return iconAction(for: member) }
         return dragPayload(at: point) == nil ? .switchStage(stageID) : nil
     }
 
@@ -1068,7 +1063,11 @@ final class StageCardView: NSControl {
     }
 
     func dragPayload(at point: CGPoint) -> RailDragPayload? {
-        if appIconMember(at: point) != nil { return nil }
+        if let member = appIconMember(at: point) {
+            // Le pointeur saisit l'icône, sans position relative dans l'aperçu.
+            return RailDragPayload(windowID: member.windowID, sourceStageID: stageID,
+                                   clickAction: iconAction(for: member), grabUnit: CGPoint(x: 0.5, y: 0.5))
+        }
         guard let hit = hitPreview(at: point) else { return nil }
         return RailDragPayload(
             windowID: hit.member.windowID,
@@ -1114,6 +1113,12 @@ final class StageCardView: NSControl {
             return (member, item.rect, localPoint)
         }
         return nil
+    }
+
+    private func iconAction(for member: PersistentStageMember) -> RailAction {
+        presentationState(for: member) == .nativeFullscreen
+            ? nativeFullscreenFocusAction(for: member)
+            : .focusStageWindow(stageID, member.windowID, member.bundleID)
     }
 
     private func nativeFullscreenFocusAction(for member: PersistentStageMember) -> RailAction {

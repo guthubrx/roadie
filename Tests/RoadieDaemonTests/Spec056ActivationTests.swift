@@ -232,6 +232,39 @@ struct Spec056ActivationTests {
         #expect(failureEvent.payload["rollbackPlacementFailed"] == .string("0"))
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func spec176NativeFullscreenDoesNotRearrangeStages(reached: Bool, fromRail: Bool) throws {
+        let target = spec056Window(2, x: 500)
+        let provider = PowerUserProvider(windows: [])
+        provider.inventory = [target.id: target.pid]
+        let writer = Spec056RestoringWriter(provider: provider, target: target, becomesReadable: true)
+        writer.focusSucceeds = false
+        writer.otherSpaceSucceeds = reached
+        var member = spec056Member(target)
+        member.presentationState = .nativeFullscreen
+        let store = StageStore(path: tempPath("spec176-native-\(reached)"))
+        store.save(PersistentStageState(scopes: [PersistentStageScope(displayID: DisplayID(rawValue: "display-main"),
+            activeStageID: StageID(rawValue: "source"), stages: [
+                PersistentStage(id: StageID(rawValue: "source")),
+                PersistentStage(id: StageID(rawValue: "destination"), members: [member])])]))
+        let before = store.state()
+        let owner = try #require(before.stageScope(for: target.id))
+        let service = SnapshotService(provider: provider, frameWriter: writer, config: RoadieConfig(),
+                                      stageStore: store, persistStateChanges: false)
+        let changed: Bool
+        if fromRail {
+            changed = StageCommandService(service: service, store: store).focusNativeFullscreen(
+                windowID: target.id, bundleID: target.bundleID, stageID: owner.stageID, displayID: owner.displayID
+            ).changed
+        } else {
+            changed = WindowSwitcherService(service: service).activate(WindowSwitcherEntry(window: target, scope: owner)).changed
+        }
+        #expect(changed == reached)
+        #expect(writer.calls == (reached ? ["space", "focus"] : ["space"]))
+        #expect(writer.frameAttempts.isEmpty)
+        #expect(store.state() == before)
+    }
+
     /// Session 106 : depuis un plein écran natif, la fenêtre visée est sur un autre espace et AX ne la voit
     /// pas. Le repli ouvre l'application et change d'espace ; sans lui, l'activation échoue comme avant et revient en arrière.
     @Test(arguments: [false, true])

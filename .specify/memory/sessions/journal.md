@@ -713,3 +713,9 @@ Session 195, 16 décembre 2026. Allègement, réactivité et résilience du daem
 Deux reproductions sur la révision de départ ont montré une restauration vers un autre propriétaire et une attribution d'actions à plusieurs règles. La restauration vérifie maintenant l'identité, y compris lors de la reprise hors écran. Le moteur et la commande d'explication utilisent la même décision. Le dernier résultat de placement est consultable en mémoire, avec cause et relecture si disponibles.
 
 Le sélecteur conserve les éléments si une exclusion échoue et distingue recherche, filtre et liste vide. Le journal filtre les titres, limite ses droits et permet un partage expurgé. Le suivi des commandes sépare attente et traitement. L'installation depuis Git vérifie la révision avant et après compilation. Les contrats et limites figurent dans la décision 033 et dans le dossier de spécification 175. Contrôles sur doublures, rendu AppKit hors écran, suite Swift en série et tests des scripts. Les preuves locales d'activation restent hors du dépôt.
+
+## Session 176 du 29 décembre 2026 - Plein écran et glisser depuis le rail
+
+Le sélecteur conserve une référence aux pleins écrans observés, vérifie le processus et le numéro de fenêtre et contrôle que la fenêtre sélectionnée est visible au premier plan. Le retour au plein écran ne modifie ni les stages ni les cadres. Le rail reprend ce contrôle lorsque le processus propriétaire est connu. En cas d'échec, le sélecteur indique qu'il n'a pas pu afficher la fenêtre.
+
+Le glisser depuis une icône sous la vignette reprend la fenêtre du clic. Les autres fenêtres de la même application restent en place. Les contrôles couvrent les vues empilée, en perspective et en mosaïque. Le rendu de la carte au repos est inchangé. Le cas Netflix dans Brave reste à confirmer en utilisation réelle.

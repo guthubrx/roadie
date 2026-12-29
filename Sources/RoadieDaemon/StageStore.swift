@@ -1769,6 +1769,13 @@ public struct PersistentStageMember: Equatable, Codable, Sendable {
     /// pid observé du processus propriétaire (SPEC-016 FR-006). Optionnel : absent des anciens fichiers.
     public var pid: Int32?
 
+    /// Reconstituer uniquement les fenêtres que le serveur de fenêtres attribue encore au même processus.
+    func offscreenWindow(in inventory: [WindowID: Int32]) -> WindowSnapshot? {
+        guard confirmedClosedAt == nil, let pid, inventory[windowID] == pid else { return nil }
+        return WindowSnapshot(id: windowID, pid: pid, appName: bundleID, bundleID: bundleID,
+                              title: title, frame: frame, isOnScreen: false, isTileCandidate: false)
+    }
+
     /// O(1). Une observation inchangée ne rafraîchit pas les dates (FR-014).
     fileprivate mutating func observe(_ window: WindowSnapshot, presentationState: WindowPresentationState?, now: Date) {
         frame = window.frame

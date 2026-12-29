@@ -593,9 +593,9 @@ public final class WindowSwitcherController {
         else { session.actionError = nil; reload(sessionID: session.id) }
     }
 
-    private func recoverAfterFailure(_ session: WindowSwitcherSession) {
+    private func recoverAfterFailure(_ session: WindowSwitcherSession, message: String = WindowSwitcherPanel.actionRefused) {
         session.state.recoverAfterFailure()
-        session.actionError = WindowSwitcherPanel.actionRefused
+        session.actionError = message
         session.panelVisible = false
         presentPanel(session)
         reload(sessionID: session.id)
@@ -639,7 +639,7 @@ public final class WindowSwitcherController {
             type: "switcher.activate",
             details: ["window": "\(entry.window.id)", "changed": "\(result.changed)", "message": result.message]
         ))
-        if result.outcome == .failed { recoverAfterFailure(session) }
+        if result.outcome == .failed { recoverAfterFailure(session, message: WindowSwitcherPanel.activationFailed) }
         else { close(session) }
     }
 

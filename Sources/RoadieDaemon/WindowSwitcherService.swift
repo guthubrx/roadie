@@ -166,10 +166,40 @@ struct WindowSwitcherService {
             return .failure("switcher activate: window \(entry.id.rawValue) no longer exists")
         }
         let store = service.effectiveStageStore
-        guard let owner = store.state().stageScope(for: entry.id) else {
+        let state = store.state()
+        guard let owner = state.stageScope(for: entry.id) else {
             return .failure("switcher activate: window \(entry.id.rawValue) has no owner stage")
         }
-        let target = snapshot.windows.first { $0.window.id == entry.id }?.window ?? entry.window
+        let live = snapshot.windows.first { $0.window.id == entry.id }?.window
+        let target = live ?? entry.window
+        guard target.matchesOwner(bundleID: entry.window.bundleID, pid: entry.window.pid) else {
+            return .failure("switcher activate: window owner changed")
+        }
+        let member = state.scopes.first { $0.displayID == owner.displayID && $0.desktopID == owner.desktopID }?
+            .stages.first { $0.id == owner.stageID }?.members.first { $0.windowID == entry.id }
+        let rememberedFullscreen = member?.presentationState == .nativeFullscreen
+            && member?.pid == target.pid && member?.bundleID == target.bundleID && member?.confirmedClosedAt == nil
+        func prepareTarget() -> Bool {
+            !entry.isHidden || WindowSwitcherWindowAccess.unhideApplication(pid: target.pid, bundleID: target.bundleID) == .performed
+        }
+        // Un plein écran natif appartient à un espace macOS. Ne pas basculer le bureau
+        // Roadie ni appliquer sa disposition, même si le plein écran reste inaccessible.
+        if live?.furniture?.isNativeFullscreen ?? (entry.isFullscreen || rememberedFullscreen) {
+            guard generation == PlacementGeneration.shared.current, prepareTarget() else {
+                return .failure("switcher activate: fullscreen unavailable")
+            }
+            let outcome = service.focusOnOtherSpace(target)
+            let success = outcome.focused && generation == PlacementGeneration.shared.current
+            var details = ["windowID": String(entry.id.rawValue), "bundleID": target.bundleID,
+                           "nativeFullscreen": "true", "opened": String(outcome.opened), "remote": String(outcome.remote),
+                           "focused": String(outcome.focused), "waitedMs": String(outcome.waitedMs)]
+            service.effectiveEvents.append(RoadieEvent(type: "window.switcher_space_focus", scope: owner, details: details))
+            if !success { details["reason"] = outcome.focused ? "superseded" : "fullscreen not reached" }
+            service.effectiveEvents.append(RoadieEvent(type: success ? "window.switcher_focused" : "window.switcher_focus_failed",
+                                                      scope: owner, details: details))
+            return success ? WindowCommandResult(message: "switcher activate: fullscreen focused", changed: true)
+                : .failure("switcher activate: fullscreen not confirmed")
+        }
         return WindowBookmarkCommandService(service: service, store: store).focusWindow(
             target,
             in: owner,
@@ -179,9 +209,7 @@ struct WindowSwitcherService {
             cause: "switcher.activate",
             eventPrefix: "window.switcher",
             requireOwnership: true,
-            prepareTarget: {
-                !entry.isHidden || WindowSwitcherWindowAccess.unhideApplication(pid: entry.window.pid, bundleID: entry.window.bundleID) == .performed
-            },
+            prepareTarget: prepareTarget,
             details: [
                 "windowID": String(entry.id.rawValue),
                 "bundleID": entry.window.bundleID,
@@ -316,19 +344,9 @@ struct WindowSwitcherService {
         for scope in persisted.scopes {
             for stage in scope.stages {
                 let stageScope = StageScope(displayID: scope.displayID, desktopID: scope.desktopID, stageID: stage.id)
-                for member in stage.members where member.confirmedClosedAt == nil && !seen.contains(member.windowID) {
-                    guard let pid = member.pid, inventory[member.windowID] == pid else { continue }
+                for member in stage.members where !seen.contains(member.windowID) {
+                    guard let window = member.offscreenWindow(in: inventory) else { continue }
                     seen.insert(member.windowID)
-                    let window = WindowSnapshot(
-                        id: member.windowID,
-                        pid: pid,
-                        appName: member.bundleID,
-                        bundleID: member.bundleID,
-                        title: member.title,
-                        frame: member.frame,
-                        isOnScreen: false,
-                        isTileCandidate: false
-                    )
                     drafts.append(draft(window: window, scope: stageScope, snapshot: snapshot, persisted: persisted, stageLabels: stageLabels))
                 }
             }
