@@ -217,7 +217,9 @@ public final class TickScheduler {
                 let ready = await prepare()
                 guard let self, !Task.isCancelled, !self.stopped, self.preparationEpoch == epoch else { return }
                 self.preparationTask = nil
-                self.preparationMs += Date().timeIntervalSince(start) * 1000
+                let elapsedMs = Date().timeIntervalSince(start) * 1000
+                self.preparationMs += elapsedMs
+                SystemCongestionMonitor.shared.recordObservation(durationMs: elapsedMs)
                 if ready {
                     self.preparationRetries = self.preparationFailures
                     if self.preparationReported {

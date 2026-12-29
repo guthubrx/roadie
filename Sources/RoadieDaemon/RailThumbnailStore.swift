@@ -146,9 +146,11 @@ final class RailThumbnailStore {
     ) -> [WindowID] {
         guard budget > 0, inFlight.isEmpty else { return [] }
         let now = Date()
+        let congested = !TestEnvironment.isRunningTests && SystemCongestionMonitor.shared.isCongested
         let due = members
             .filter { member in
                 guard !protectedWindowIDs.contains(member.windowID) else { return false }
+                if congested, images[member.windowID] != nil { return false }
                 if let minimumWidth, (images[member.windowID]?.size.width ?? 0) < minimumWidth, inFlight.isEmpty { return true }
                 return isDue(member, now: now, isParked: parkedWindowIDs.contains(member.windowID))
             }

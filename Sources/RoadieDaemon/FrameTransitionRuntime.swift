@@ -35,6 +35,7 @@ public final class FrameTransitionRuntime {
     private let generations: PlacementGeneration
     private let events: EventLog
     private let isMouseDown: () -> Bool
+    private let isCongested: () -> Bool
     private let sceneCapture: @MainActor (StageSceneContext) async -> CGImage?
     private let presentsScenes: Bool
     var isAnimatingScene: Bool { session?.scene?.phase == .animating }
@@ -60,6 +61,22 @@ public final class FrameTransitionRuntime {
     static func shouldRunIntermediate(estimatedWriteDuration: TimeInterval, remaining: TimeInterval) -> Bool {
         guard estimatedWriteDuration > slowWriteThreshold, remaining.isFinite else { return true }
         return estimatedWriteDuration <= remaining
+    }
+
+    /// Place les fenêtres entrantes / visibles (`!preservesSize`) avant les masquages (`preservesSize`)
+    /// lors d'une bascule de stage (Palier 4) : l'utilisateur voit d'abord sa destination apparaître.
+    nonisolated static func prioritizeIncomingBeforeHiding(_ commands: [ApplyCommand]) -> [ApplyCommand] {
+        var incoming: [ApplyCommand] = []
+        var hiding: [ApplyCommand] = []
+        incoming.reserveCapacity(commands.count)
+        for command in commands {
+            if command.preservesSize {
+                hiding.append(command)
+            } else {
+                incoming.append(command)
+            }
+        }
+        return incoming + hiding
     }
 
     static func optimizedFinalCommands(
@@ -93,8 +110,12 @@ public final class FrameTransitionRuntime {
          sceneCapture: @escaping @MainActor (StageSceneContext) async -> CGImage? = { await RailThumbnailStore.shared.captureScene($0) },
          isMouseDown: @escaping () -> Bool = {
              UserInputActivity.shared.isCapturedPointerHeld || NSEvent.pressedMouseButtons != 0
+         },
+         isCongested: @escaping () -> Bool = {
+             !TestEnvironment.isRunningTests && SystemCongestionMonitor.shared.isCongested
          }) {
         self.generations = generations; self.events = events; self.isMouseDown = isMouseDown
+        self.isCongested = isCongested
         self.sceneCapture = sceneCapture; self.presentsScenes = presentsScenes
     }
 
@@ -105,6 +126,7 @@ public final class FrameTransitionRuntime {
         let policy = policyOverride ?? service.effectiveConfig.fx.animations.policy(for: action)
         guard policy.enabled, !plan.commands.isEmpty, generation == generations.current,
               generation != PlacementGeneration.outsideBudget, !isMouseDown() else { return nil }
+        let congested = isCongested()
         events.append(RoadieEvent(type: "effects.frames_policy", details: [
             "generation": String(generation), "action": action.rawValue,
             "direction": transitionDirection?.rawValue ?? "none",
@@ -114,7 +136,7 @@ public final class FrameTransitionRuntime {
                 return "\(command.window.id.rawValue):\(from.x),\(from.y),\(from.width),\(from.height)->\(to.x),\(to.y),\(to.width),\(to.height);preservesSize=\(command.preservesSize)"
             }.joined(separator: "|")
         ]))
-        let isScene = stageScene != nil && transitionDirection != nil && action == .stage
+        let isScene = !congested && stageScene != nil && transitionDirection != nil && action == .stage
         if session?.generation != generation || session?.finalSubmitted == true || session?.scene != nil || isScene {
             let retained = Set(plan.commands.map { "ax-\(ObjectIdentifier(self))-\($0.window.pid)-\($0.window.id.rawValue)" })
             // Révoquer les anciens lots sans perdre la vitesse des fenêtres reprises.
@@ -169,6 +191,22 @@ public final class FrameTransitionRuntime {
             }
             self.timer = timer; RunLoop.main.add(timer, forMode: .common)
         }
+        if congested {
+            // Mode dégradé doux sous charge (Palier 1 + Palier 3 + Palier 4) : zéro trame 120 Hz,
+            // zéro capture ScreenCaptureKit, zéro blocage `@MainActor` ; envoie directement le lot
+            // final asynchrone sur les files par PID (annulable par génération), fenêtres entrantes d'abord.
+            let prioritized = Self.prioritizeIncomingBeforeHiding(plan.commands).map { original -> ApplyCommand in
+                var command = original
+                if immediateWindowIDs.contains(command.window.id) { command.positionsBeforeResizing = true }
+                return command
+            }
+            current.commands = Dictionary(prioritized.map { ($0.window.id, $0) }, uniquingKeysWith: { _, last in last })
+            current.windows = Dictionary(prioritized.map { ($0.window.id, $0.window) }, uniquingKeysWith: { _, last in last })
+            current.finalSubmitted = true
+            current.dispatcher.submit(prioritized, generation: current.generation)
+            return ApplyResult(attempted: 0, applied: 0, clamped: 0, failed: 0,
+                items: prioritized.map { ApplyResultItem(windowID: $0.window.id, status: .deferred, requested: $0.frame, actual: nil) })
+        }
         if let stageScene, let transitionDirection, action == .stage {
             // Un changement de stage utilise uniquement les cadres finaux sous deux images.
             // Aucun aller-retour AX pour produire une image d'animation.
@@ -183,7 +221,7 @@ public final class FrameTransitionRuntime {
                     guard let current, current.permit.isCurrent else { return }
                     current.finalSubmitted = true
                     let commands = Self.optimizedFinalCommands(
-                        Array(current.commands.values),
+                        Self.prioritizeIncomingBeforeHiding(Array(current.commands.values)),
                         windows: current.windows,
                         mayChange: { current.dispatcher.mayChange($0) }
                     )

@@ -407,13 +407,15 @@ func installWorkspaceObservers(maintainer: LayoutMaintainer, scheduler: TickSche
     workspaceObservers.append(center.addObserver(
         forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
     ) { notification in
-        let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        let pid = app?.processIdentifier
+        let isRegular = app?.activationPolicy == .regular
         MainActor.assumeIsolated {
-            let alreadyKnown = pid.flatMap { activatedPID in
-                service.cachedGestureSnapshot()?.windows.contains {
-                    $0.window.pid == activatedPID && $0.window.isTileCandidate
-                }
-            } ?? false
+            let snapshot = service.cachedGestureSnapshot()
+            let alreadyKnown = !isRegular || (pid.flatMap { activatedPID in
+                snapshot?.windows.contains { $0.window.pid == activatedPID && $0.window.isTileCandidate } == true
+                    || snapshot?.existingWindowPIDs?.values.contains(activatedPID) == true
+            } ?? false)
             scheduler.request(cause: "ax:didActivateApplication", discoverWindows: !alreadyKnown)
         }
     })
@@ -630,7 +632,14 @@ func startTilerComponent(safetyNetInterval: Double, ticks: Int?, displaySettleSe
                 }
             }
         }
-        scheduler.request(cause: "ax:\(event.name)", delay: isFrameChange ? .externalChange : .event)
+        var discoverWindows: Bool?
+        if event.name == kAXWindowCreatedNotification as String, let windowID = event.windowID {
+            if let existing = service.cachedGestureSnapshot()?.windows.first(where: { $0.window.id.rawValue == windowID }),
+               !existing.window.isTileCandidate {
+                discoverWindows = false
+            }
+        }
+        scheduler.request(cause: "ax:\(event.name)", delay: isFrameChange ? .externalChange : .event, discoverWindows: discoverWindows)
     })
     liveObserver.start()
     tilerLiveObserver = liveObserver
@@ -648,6 +657,15 @@ case "run":
 
     // Verrou d'instance partagé avec `tiler` (FR-019), tenu jusqu'à la sortie.
     acquireInstanceLock("roadied", label: "run")
+    // Empêche App Nap et la relégation sur cœurs lents sous charge CPU tout en préservant la veille système.
+    let interactiveActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+        reason: "Roadie interactive window management"
+    )
+    ShutdownRegistry.register { ProcessInfo.processInfo.endActivity(interactiveActivity) }
+    ShutdownRegistry.register { DedicatedEventTapThread.shared.stop() }
+    StageStore.enableInMemoryAsyncPersistence(for: service.effectiveStageStore.fileURL)
+    ShutdownRegistry.register { StageStore.flushAll() }
     startDaemonStatusPublisher(mode: "run")
 
     // Démarrage des composants via les fonctions uniques partagées avec le mode modulaire
@@ -679,6 +697,14 @@ case "tiler":
     let displaySettleSeconds = max(0.5, (value(after: "--display-settle-ms").flatMap(Double.init) ?? 1500) / 1000)
     let safetyNetInterval = safetyNetIntervalSeconds()
     runComponent("tiler", lockName: "roadied") {
+        let interactiveActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Roadie interactive window management"
+        )
+        ShutdownRegistry.register { ProcessInfo.processInfo.endActivity(interactiveActivity) }
+    ShutdownRegistry.register { DedicatedEventTapThread.shared.stop() }
+    StageStore.enableInMemoryAsyncPersistence(for: service.effectiveStageStore.fileURL)
+    ShutdownRegistry.register { StageStore.flushAll() }
         startDaemonStatusPublisher(mode: "tiler")
         if !args.contains("--no-restore-safety") { startRestoreSafetyComponent() }
         startTilerComponent(

@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import os
 import RoadieCore
 
 enum WindowSwitcherModifier: String, CaseIterable, Hashable, Sendable {
@@ -134,7 +135,18 @@ final class WindowSwitcherHotkeyRegistry {
     private var escapeRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private var entries: [WindowSwitcherHotkeyPlan.Entry] = []
-    private var tapEntries: [WindowSwitcherHotkeyPlan.Entry] = []
+    private struct TapState: @unchecked Sendable {
+        var entries: [WindowSwitcherHotkeyPlan.Entry] = []
+        var tap: CFMachPort?
+    }
+
+    private let tapState = OSAllocatedUnfairLock(initialState: TapState())
+    private var tapEntries: [WindowSwitcherHotkeyPlan.Entry] = [] {
+        didSet {
+            let entries = tapEntries
+            tapState.withLock { $0.entries = entries }
+        }
+    }
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
     private var eventTapToken: UnsafeMutableRawPointer?
@@ -266,7 +278,7 @@ final class WindowSwitcherHotkeyRegistry {
             guard let owner = KeyEventTapOwners.shared.owner(for: refcon) as? WindowSwitcherHotkeyRegistry else {
                 return Unmanaged.passUnretained(event)
             }
-            let consumed = MainActor.assumeIsolated { owner.handleTapEvent(type, event: event) }
+            let consumed = owner.handleTapEventOffMain(type, event: event)
             return consumed ? nil : Unmanaged.passUnretained(event)
         }
         guard let tap = CGEvent.tapCreate(
@@ -282,19 +294,26 @@ final class WindowSwitcherHotkeyRegistry {
         }
         eventTap = tap
         eventTapToken = token
+        let boxedTap = SendableCFRef(value: tap)
+        let currentEntries = tapEntries
+        tapState.withLock { $0.tap = boxedTap.value; $0.entries = currentEntries }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         eventTapSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        if let source, !DedicatedEventTapThread.shared.addSource(source) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
         CGEvent.tapEnable(tap: tap, enable: true)
         return true
     }
 
     private func removeEventTap() {
+        tapState.withLock { $0.tap = nil; $0.entries = [] }
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
         if let source = eventTapSource {
+            DedicatedEventTapThread.shared.removeSource(source)
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
         if let token = eventTapToken {
@@ -305,20 +324,25 @@ final class WindowSwitcherHotkeyRegistry {
         eventTapToken = nil
     }
 
-    private func handleTapEvent(_ type: CGEventType, event: CGEvent) -> Bool {
+    /// Exécuté directement sur le fil dédié `.userInteractive` (Palier 2) : zéro saut vers `@MainActor`
+    /// pour les touches ordinaires, interception < 0,1 ms pour les raccourcis du sélecteur.
+    nonisolated private func handleTapEventOffMain(_ type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+            if let tap = tapState.withLock({ $0.tap.map(SendableCFRef.init) })?.value {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
             return false
         }
         guard type == .keyDown else { return false }
         let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
-        guard let match = Self.matchTapEntry(keyCode: keyCode, flags: event.flags, in: tapEntries) else {
+        let snapshot = tapState.withLock { $0.entries }
+        guard let match = Self.matchTapEntry(keyCode: keyCode, flags: event.flags, in: snapshot) else {
             return false
         }
         let profileID = match.profileID
         let backwards = match.backwards
-        Task { @MainActor [weak self] in
-            self?.onPress(profileID, backwards)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.onPress(profileID, backwards) }
         }
         return true
     }

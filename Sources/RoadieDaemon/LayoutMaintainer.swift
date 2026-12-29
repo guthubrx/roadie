@@ -320,32 +320,61 @@ public final class LayoutMaintainer {
     /// (`ax:<notification>`, `command:<nom>`, `drag`, `deadline`, `safety`) ; une échéance est nommée ici.
     // O(n · s) - n fenêtres, s scopes actifs.
     private var preparedTickSnapshot: DaemonSnapshot?
+    private var preparedRawFocusedWindowID: WindowID?
+    private var hasPreparedRawFocusedWindowID = false
+    private var consecutivePrepareRejections = 0
 
     /// Seule l'observation AX attend en arrière-plan. Aucune mutation de l'arbre
     /// ou commande de placement ne quitte le fil principal.
     @MainActor public func prepareTick() async -> Bool {
         preparedTickSnapshot = nil
+        preparedRawFocusedWindowID = nil
+        hasPreparedRawFocusedWindowID = false
         let date = now()
         if missionControlActive() { missionControlLastSeen = date }
         if previewHold.isHeld(at: date)
             || missionControlLastSeen.map({ date.timeIntervalSince($0) < Self.missionControlSettle }) == true {
             // La passe courte conserve les événements de pause et leur échéance,
             // sans relever ni réconcilier les cadres transitoires de Mission Control.
+            consecutivePrepareRejections = 0
             return true
         }
         let generation = generations.current
-        guard let snapshot = await service.readerSnapshot(followFocus: true, producerCycle: intervalSeconds, isCurrent: {
-            generation == self.generations.current && !self.mouseButtonsPressed()
-                && !self.previewHold.isHeld(at: self.now()) && !self.missionControlActive()
-        }),
-              !Task.isCancelled, generation == generations.current else { return false }
+        let allowConcurrent = consecutivePrepareRejections > 0
+            || (!TestEnvironment.isRunningTests && SystemCongestionMonitor.shared.isCongested)
+        var capturedRawFocus: WindowID?
+        var hasCapturedRawFocus = false
+        guard let snapshot = await service.readerSnapshot(
+            followFocus: true,
+            producerCycle: intervalSeconds,
+            allowConcurrentObservationChange: allowConcurrent,
+            onRawFocusedWindowID: { rawFocus in
+                capturedRawFocus = rawFocus
+                hasCapturedRawFocus = true
+            },
+            isCurrent: {
+                generation == self.generations.current && !self.mouseButtonsPressed()
+                    && !self.previewHold.isHeld(at: self.now()) && !self.missionControlActive()
+            }
+        ),
+              !Task.isCancelled, generation == generations.current else {
+            consecutivePrepareRejections += 1
+            return false
+        }
+        consecutivePrepareRejections = 0
         preparedTickSnapshot = snapshot
+        preparedRawFocusedWindowID = capturedRawFocus
+        hasPreparedRawFocusedWindowID = hasCapturedRawFocus
         return true
     }
 
     public func tick(cause: String) -> MaintenanceTick {
         let prepared = preparedTickSnapshot
+        let preparedRawFocus = preparedRawFocusedWindowID
+        let hasPreparedRawFocus = hasPreparedRawFocusedWindowID
         preparedTickSnapshot = nil
+        preparedRawFocusedWindowID = nil
+        hasPreparedRawFocusedWindowID = false
         // La précision des paramètres n'est jamais conservée dans les autres appels du service.
         defer { service.exactLayoutScopes = [] }
         let startedAt = Date()
@@ -564,7 +593,11 @@ public final class LayoutMaintainer {
             item.entry.scope.map { snapshot.state.activeScope(on: $0.displayID) == $0 } == true
         }
         let activatesApplication = cause.contains("didActivateApplication") || cause.contains("AXFocusedWindowChanged")
-        let observedFocusedWindowID = hasActiveFullscreen || activatesApplication ? service.focusedWindowID() : nil
+        // Réutilise le focus système brut déjà relevé hors `@MainActor` pendant `prepareTick()`
+        // (zéro IPC AX synchrone sur le fil principal) ; conserve le repli direct hors passe préparée.
+        let observedFocusedWindowID = hasActiveFullscreen || activatesApplication
+            ? (hasPreparedRawFocus ? preparedRawFocus : service.focusedWindowID())
+            : nil
         if activatesApplication {
             if let id = observedFocusedWindowID, id != lastRestorationActivationWindowID,
                failedRestorations.removeValue(forKey: id) != nil {

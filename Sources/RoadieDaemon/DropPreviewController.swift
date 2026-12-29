@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import RoadieAX
 import RoadieCore
 import RoadieTiler
@@ -767,16 +768,45 @@ final class WindowDragReorderController {
     private let events: EventLog
     private let userInput: UserInputActivity
     private let dragActivity: WindowDragActivity
-    private var pending: PendingWindowDrag?
+    private struct DragTapFastPath: @unchecked Sendable {
+        var owned = false
+        var draining = false
+        var hasPending = false
+        var hasPressWindow = false
+        var tap: CFMachPort?
+    }
+
+    private let tapFastPath = OSAllocatedUnfairLock(initialState: DragTapFastPath())
+    private var pending: PendingWindowDrag? {
+        didSet {
+            let hasPending = pending != nil
+            tapFastPath.withLock { $0.hasPending = hasPending }
+        }
+    }
     private var qualification: Task<Void, Never>?
     private var qualificationState: WindowDragQualification?
     private var nativeMovementPassed = false
     private var decisionMade = false
-    private var owned = false
-    private var draining = false
+    private var owned = false {
+        didSet {
+            let isOwned = owned
+            tapFastPath.withLock { $0.owned = isOwned }
+        }
+    }
+    private var draining = false {
+        didSet {
+            let isDraining = draining
+            tapFastPath.withLock { $0.draining = isDraining }
+        }
+    }
     private var nativeReleaseSent = false
     private let pointerPreview: DragPointerPreview
-    private var pressWindow: WindowSnapshot?
+    private var pressWindow: WindowSnapshot? {
+        didSet {
+            let hasPressWindow = pressWindow != nil
+            tapFastPath.withLock { $0.hasPressWindow = hasPressWindow }
+        }
+    }
     private var lastDragEvent: CGEvent?
     private var nativeProbe: Task<(CGRect?, Bool), Never>?
     private var nativeProbeStarted = false
@@ -807,7 +837,7 @@ final class WindowDragReorderController {
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let controller = Unmanaged<WindowDragReorderController>.fromOpaque(refcon).takeUnretainedValue()
-            let consumed = MainActor.assumeIsolated { controller.capture(type, event: event) }
+            let consumed = controller.handleTapEventOffMain(type, event: event)
             return consumed ? nil : Unmanaged.passUnretained(event)
         }
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
@@ -817,16 +847,78 @@ final class WindowDragReorderController {
             return
         }
         mouseTap = tap
+        let boxedTap = SendableCFRef(value: tap)
+        tapFastPath.withLock { $0.tap = boxedTap.value }
         mouseTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), mouseTapSource, .commonModes)
+        if let mouseTapSource, !DedicatedEventTapThread.shared.addSource(mouseTapSource) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), mouseTapSource, .commonModes)
+        }
         CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    /// Filtre ultra-rapide sur le fil dédié `.userInteractive` (Palier 2) : hors glisser de fenêtre
+    /// actif, 100 % des `mouseMoved`, `keyDown`, `flagsChanged`, `leftMouseUp` et `leftMouseDown`
+    /// ne bloquent jamais le fil d'entrée ni `@MainActor`.
+    nonisolated private func handleTapEventOffMain(_ type: CGEventType, event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUserData) == ModifierWindowGestureController.replayMarker {
+            return false
+        }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = tapFastPath.withLock({ $0.tap.map(SendableCFRef.init) })?.value {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.resetAfterTapDisabled() }
+            }
+            return false
+        }
+        if WindowDragNativeRelease.matches(event) { return false }
+        let fast = tapFastPath.withLock { $0 }
+        switch type {
+        case .mouseMoved:
+            guard fast.owned || fast.draining else { return false }
+        case .keyDown:
+            guard fast.owned else { return false }
+        case .flagsChanged:
+            guard fast.owned || fast.hasPending else { return false }
+        case .leftMouseUp:
+            guard fast.owned || fast.draining else { return false }
+        case .leftMouseDragged:
+            guard fast.owned || fast.draining || fast.hasPending || fast.hasPressWindow else { return false }
+        case .leftMouseDown:
+            if !(fast.owned || fast.draining), let copy = event.copy() {
+                let boxedCopy = SendableCFRef(value: copy)
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated { _ = self?.capture(.leftMouseDown, event: boxedCopy.value) }
+                }
+                return false
+            }
+        default:
+            return false
+        }
+        let boxedEvent = SendableCFRef(value: event)
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated { self.capture(type, event: boxedEvent.value) }
+        }
+    }
+
+    private func resetAfterTapDisabled() {
+        pointerSequence &+= 1
+        dragDeliveryScheduled = false; queuedDragPoint = nil
+        userInput.setCapturedPointerHeld(false)
+        owned = false; draining = false; nativeReleaseSent = false
+        cancelPendingDrag()
     }
 
     func stopMouseCapture() { cancelPendingDrag(); removeMouseCapture() }
     private func removeMouseCapture() {
         pointerPreview.end(); nativeProbe?.cancel(); nativeProbe = nil
+        tapFastPath.withLock { $0.tap = nil }
         if let mouseTap { CGEvent.tapEnable(tap: mouseTap, enable: false) }
-        if let mouseTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), mouseTapSource, .commonModes) }
+        if let mouseTapSource {
+            DedicatedEventTapThread.shared.removeSource(mouseTapSource)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), mouseTapSource, .commonModes)
+        }
         mouseTapSource = nil; mouseTap = nil
         qualification?.cancel(); qualification = nil
         qualificationState = nil

@@ -355,7 +355,7 @@ public final class AXUnresponsiveApps: Sendable {
     /// signifie que son serveur AX finit de s'initialiser, pas qu'elle est gelée.
     public static let startupGraceDuration: TimeInterval = 4
     public static let startupBackoffDuration: TimeInterval = 0.2
-    public static let slowCallThreshold: TimeInterval = 0.25
+    public static let slowCallThreshold: TimeInterval = 0.18
 
     private struct State: Sendable {
         var resumeAt: [pid_t: Date] = [:]
@@ -630,10 +630,10 @@ final class AXAttributeCache: @unchecked Sendable {
     /// Âge minimal avant mise en cache : une fenêtre neuve n'expose pas toujours tous ses boutons.
     static let minimumAge: TimeInterval = 0.5
     /// Durée maximale de réutilisation des attributs volatils d'une fenêtre d'arrière-plan immobile
-    /// sans événement AX ni changement de cadre CGWindow (Lot H : 2 s, Lot K : 15 s car
-    /// `AXWindowEventObserver` invalide immédiatement le PID sur tout événement AX et tout
-    /// changement de cadre CGWindow force déjà une relecture fraîche).
-    static let volatileTTL: TimeInterval = 15.0
+    /// sans événement AX ni changement de cadre CGWindow (Palier 4 : 60 s car `AXWindowEventObserver`
+    /// invalide immédiatement le PID sur tout événement AX et tout changement de cadre CGWindow
+    /// force déjà une relecture fraîche).
+    static let volatileTTL: TimeInterval = 60.0
 
     private struct Entry {
         var pid: pid_t
@@ -800,7 +800,7 @@ struct AXApplicationWindows: @unchecked Sendable {
 
         var entries: [(id: CGWindowID?, element: AXUIElement)] = []
         for element in windows {
-            AXMessaging.configure(element)
+            AXMessaging.configure(element, timeout: AXMessaging.observationTimeout)
             var id = CGWindowID()
             let idStart = CFAbsoluteTimeGetCurrent()
             let idError = AXUIElementGetWindowID(element, &id)
@@ -824,7 +824,7 @@ struct AXApplicationWindows: @unchecked Sendable {
             children: { value($0, kAXChildrenAttribute) as? [AXUIElement] ?? [] },
             identifier: { element in
                 guard !registry.isQuarantined(pid) else { return nil }
-                AXMessaging.configure(element)
+                AXMessaging.configure(element, timeout: AXMessaging.observationTimeout)
                 var id = CGWindowID()
                 let start = CFAbsoluteTimeGetCurrent()
                 let error = AXUIElementGetWindowID(element, &id)
@@ -1497,6 +1497,18 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
         let registry = AXUnresponsiveApps.shared
         guard !registry.isQuarantined(pid) else { return cache.lastKnown(for: id) }
 
+        // Palier 4 (dirty-PID) : avant même toute énumération `kAXWindows`, si cette fenêtre
+        // d'arrière-plan est immobile et sans événement AX récent, réutiliser ses attributs
+        // en O(1) (0 IPC AX) tout en préservant son index existant dans `appWindows` pour l'écrivain.
+        if let reused = cache.reusableAttributes(
+            for: id, frame: frame, isFrontmostPID: isFrontmostPID, stableTTL: cacheTTL
+        ) {
+            if appWindows[pid] == nil, let existingIndex = AXWindowIndexCache.shared.windows(for: pid) {
+                appWindows.updateValue(existingIndex, forKey: pid)
+            }
+            return reused
+        }
+
         let index: AXApplicationWindows?
         if let memo = appWindows[pid] {
             index = memo
@@ -1519,12 +1531,6 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
         let lastKnown = cache.lastKnown(for: id)
         guard let element = index?.element(id: id) else {
             return registry.isQuarantined(pid) ? lastKnown : nil
-        }
-        // Lot H : fenêtre d'arrière-plan stable et immobile sans événement AX récent -> 0 IPC AX.
-        if let reused = cache.reusableAttributes(
-            for: id, frame: frame, isFrontmostPID: isFrontmostPID, stableTTL: cacheTTL
-        ) {
-            return reused
         }
         guard let reading = Self.readVolatile(element, pid: pid) else { return lastKnown }
 
@@ -1605,11 +1611,13 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
 
         var fullscreenEnabled = false
         if isElement(fullscreenButton) {
+            let buttonElement = fullscreenButton as! AXUIElement // Safe : isElement
+            AXMessaging.configure(buttonElement, timeout: AXMessaging.observationTimeout)
             var rawEnabled: CFTypeRef?
             let enabledStart = CFAbsoluteTimeGetCurrent()
             let enabledError = AXCallTimings.shared.measure(pid) {
                 AXUIElementCopyAttributeValue(
-                    fullscreenButton as! AXUIElement, kAXEnabledAttribute as CFString, &rawEnabled // Safe : isElement
+                    buttonElement, kAXEnabledAttribute as CFString, &rawEnabled
                 )
             }
             if registry.noteResult(enabledError, pid: pid, elapsed: CFAbsoluteTimeGetCurrent() - enabledStart) { return nil }
@@ -1659,6 +1667,7 @@ public final class LiveSystemSnapshotProvider: SystemSnapshotProviding {
         else { return nil }
 
         let focusedElement = focused as! AXUIElement // Safe: CFTypeID verified above
+        AXMessaging.configure(focusedElement, timeout: AXMessaging.observationTimeout)
         // Voie rapide : si AX donne directement le windowID, on retourne sans appel a windows().
         var id = CGWindowID()
         let idStart = CFAbsoluteTimeGetCurrent()
@@ -1878,6 +1887,8 @@ public struct AXWindowFrameWriter: WindowFrameWriting {
                 failure = .quarantined
             } else if let element = element(pid: pid, id: update.window.id, title: update.window.title,
                                             frame: update.window.frame, windows: &windows, reserved: reserved) {
+                // Les lectures d'observation posent 0,25 s : restaurer le budget 0,5 s avant écriture explicite.
+                AXMessaging.configure(element, timeout: AXMessaging.timeout)
                 // Le snapshot peut précéder l'entrée en plein écran natif. Un état vrai
                 // relu interdit toute écriture (y compris intermédiaire) et ne consomme pas le budget.
                 let nativeStart = CFAbsoluteTimeGetCurrent()

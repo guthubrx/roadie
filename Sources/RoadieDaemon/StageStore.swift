@@ -171,10 +171,34 @@ public struct StageStore: Sendable {
         return "~/.roadies/stages.json"
     }
 
-    /// Lecture sans verrou. Si le fichier est illisible, renvoie un état vide (les appelants
-    /// restent fonctionnels) ; `loadFailure` le signale et les écritures sont refusées.
+    /// Active le cache mémoire autoritaire avec persistance asynchrone regroupée (50 ms)
+    /// pour le processus écrivain unique (`roadied run` / `tiler`, Palier 3, Spec 177).
+    /// Les tests et la CLI autonome gardent le mode synchrone sauf activation explicite.
+    public static func enableInMemoryAsyncPersistence(for url: URL) {
+        StageStoreMemoryRuntime.shared.enable(for: url)
+    }
+
+    public static func disableInMemoryAsyncPersistence(for url: URL) {
+        StageStoreMemoryRuntime.shared.disable(for: url)
+    }
+
+    /// Force l'écriture synchrone de tous les états modifiés en mémoire (arrêt daemon / tests).
+    public static func flushAll() {
+        StageStoreMemoryRuntime.shared.flushAll()
+    }
+
+    /// Signature légère tenant compte des mutations en mémoire non encore vidées sur disque. O(1).
+    public static func effectiveStamp(for url: URL) -> [Int64] {
+        StageStoreMemoryRuntime.shared.effectiveStamp(for: url)
+    }
+
+    /// Lecture sans verrou. En mode mémoire autoritaire (`roadied`), lecture O(1) en RAM (rechargée
+    /// automatiquement si un processus externe a modifié le fichier). Sinon lecture disque.
     public func state() -> PersistentStageState {
-        JSONPersistence.load(PersistentStageState.self, from: url, default: PersistentStageState())
+        if let cached = StageStoreMemoryRuntime.shared.readIfEnabled(for: url) {
+            return cached
+        }
+        return JSONPersistence.load(PersistentStageState.self, from: url, default: PersistentStageState())
     }
 
     /// Erreur de chargement si le fichier d'état existe mais est illisible (SPEC-016 FR-015).
@@ -194,10 +218,14 @@ public struct StageStore: Sendable {
     }
 
     /// Modifie l'état en une transaction lecture-modification-écriture exclusive (SPEC-016 FR-013).
-    /// `body` ne doit pas rappeler `save`/`mutate` sur ce store (verrou non réentrant).
+    /// En mode mémoire autoritaire (`roadied`), applique en RAM (< 0,05 ms) et persiste sur disque
+    /// de façon regroupée (50 ms) hors `@MainActor`.
     @discardableResult
     public func mutate<R>(_ body: (inout PersistentStageState) throws -> R) rethrows -> R {
-        try JSONPersistence.mutate(
+        if let result = try StageStoreMemoryRuntime.shared.mutateIfEnabled(for: url, body: body) {
+            return result
+        }
+        return try JSONPersistence.mutate(
             PersistentStageState.self,
             at: url,
             default: PersistentStageState(),
@@ -211,7 +239,10 @@ public struct StageStore: Sendable {
     /// changement perdu (REL-021). `mutate` reste pour les chemins internes qui n'annoncent rien.
     @discardableResult
     public func mutateChecked<R>(_ body: (inout PersistentStageState) throws -> R) throws -> R {
-        try JSONPersistence.mutateChecked(
+        if let result = try StageStoreMemoryRuntime.shared.mutateCheckedIfEnabled(for: url, body: body) {
+            return result
+        }
+        return try JSONPersistence.mutateChecked(
             PersistentStageState.self,
             at: url,
             default: PersistentStageState(),

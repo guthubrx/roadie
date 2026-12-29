@@ -1,11 +1,12 @@
 import AppKit
+import os
 import RoadieAX
 import RoadieCore
 
 /// Réserve une paire gauche pour Roadie. Sous le seuil, la paire est rendue à l'application.
 @MainActor
 public final class ModifierWindowGestureController {
-    static let replayMarker: Int64 = 0x52444D4F44434C4B
+    nonisolated static let replayMarker: Int64 = 0x52444D4F44434C4B
     private struct Press {
         let id = UUID()
         let point: CGPoint
@@ -26,9 +27,31 @@ public final class ModifierWindowGestureController {
     private let clock: () -> Date
     private let physicalLeftPressed: () -> Bool
     private let onPress: () -> Void
-    private var config: TilingConfig
-    private var press: Press?
-    private var draining = false
+    private struct TapFastPath: @unchecked Sendable {
+        var tiling = TilingConfig()
+        var activeSession = false
+        var tap: CFMachPort?
+    }
+
+    private let tapFastPath = OSAllocatedUnfairLock(initialState: TapFastPath())
+    private var config: TilingConfig {
+        didSet {
+            let nextConfig = config
+            tapFastPath.withLock { $0.tiling = nextConfig }
+        }
+    }
+    private var press: Press? {
+        didSet {
+            let active = press != nil || draining
+            tapFastPath.withLock { $0.activeSession = active }
+        }
+    }
+    private var draining = false {
+        didSet {
+            let active = press != nil || draining
+            tapFastPath.withLock { $0.activeSession = active }
+        }
+    }
     private var preparing = false
     private var sequence: UInt64 = 0
     private var tap: CFMachPort?
@@ -48,7 +71,9 @@ public final class ModifierWindowGestureController {
         let source = CGEventSource(stateID: .privateState)
         source?.userData = Self.replayMarker
         replaySource = source
-        config = service.effectiveConfig.tiling
+        let initialConfig = service.effectiveConfig.tiling
+        config = initialConfig
+        tapFastPath.withLock { $0.tiling = initialConfig }
         self.snapshotProvider = snapshotProvider ?? { service.cachedGestureSnapshot() }
         self.clock = clock; self.physicalLeftPressed = physicalLeftPressed; self.onPress = onPress
     }
@@ -80,7 +105,7 @@ public final class ModifierWindowGestureController {
             .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let owner = KeyEventTapOwners.shared.owner(for: refcon) as? ModifierWindowGestureController else { return Unmanaged.passUnretained(event) }
-            let consumed = MainActor.assumeIsolated { owner.handle(type, event: event) }
+            let consumed = owner.handleTapEventOffMain(type, event: event)
             return consumed ? nil : Unmanaged.passUnretained(event)
         }
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -94,9 +119,39 @@ public final class ModifierWindowGestureController {
         }
         tapFailureReported = false; nextTapAttemptAt = .distantPast
         self.tap = tap; context = token
+        let boxedTap = SendableCFRef(value: tap)
+        let currentConfig = config
+        tapFastPath.withLock { $0.tap = boxedTap.value; $0.tiling = currentConfig }
         source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        if let source, !DedicatedEventTapThread.shared.addSource(source) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        }
         CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    /// Filtre ultra-rapide sur le fil dédié `.userInteractive` (Palier 2) : hors geste modificateur
+    /// réellement amorcé ou en cours, 0 saut vers `@MainActor` et 0 gel clavier/souris.
+    nonisolated private func handleTapEventOffMain(_ type: CGEventType, event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUserData) == Self.replayMarker { return false }
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = tapFastPath.withLock({ $0.tap.map(SendableCFRef.init) })?.value {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.cancel() }
+            }
+            return false
+        }
+        let fast = tapFastPath.withLock { $0 }
+        if !fast.activeSession {
+            guard type == .leftMouseDown,
+                  ModifierWindowOperation.resolve(flags: event.flags, config: fast.tiling) != nil
+            else { return false }
+        }
+        let boxedEvent = SendableCFRef(value: event)
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated { self.handle(type, event: boxedEvent.value) }
+        }
     }
 
     /// Aucune E/S ni attente AX dans ce callback ; le runtime est préparé au premier mouvement.
@@ -259,9 +314,14 @@ public final class ModifierWindowGestureController {
         input.setCapturedPointerHeld(false); removeTap()
     }
     private func removeTap() {
+        tapFastPath.withLock { $0.tap = nil; $0.activeSession = false }
         if let context { KeyEventTapOwners.shared.remove(context) }; context = nil
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes); CFRunLoopSourceInvalidate(source) }
+        if let source {
+            DedicatedEventTapThread.shared.removeSource(source)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
+        }
         tap = nil; source = nil
     }
 }

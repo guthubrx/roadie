@@ -17,7 +17,7 @@ public struct AutomationQueryService {
         self.eventLog = eventLog
     }
 
-    public func query(_ name: String) -> AutomationQueryResult {
+    public func query(_ name: String, preferCachedSnapshot: Bool = false) -> AutomationQueryResult {
         switch name {
         case "events":
             return result(name, eventLog.envelopes(limit: 50))
@@ -42,7 +42,7 @@ public struct AutomationQueryService {
             break
         }
 
-        let snapshot = service.snapshot()
+        let snapshot = (preferCachedSnapshot ? service.cachedGestureSnapshot() : nil) ?? service.snapshot()
         let automation = snapshot.automationSnapshot()
         switch name {
         case "state":

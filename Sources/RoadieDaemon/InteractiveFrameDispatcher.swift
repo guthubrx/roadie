@@ -99,6 +99,7 @@ final class InteractiveFrameDispatcher {
             let (result, elapsed) = await work.value
             guard let self else { return }
             self.active.removeValue(forKey: pid)
+            SystemCongestionMonitor.shared.recordAXWrite(durationMs: elapsed * 1000)
             if permit.isCurrent {
                 self.lastWriteDurations[pid] = elapsed
                 self.service.publishInteractive(result, commands: batch.plan.commands)

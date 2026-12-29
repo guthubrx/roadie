@@ -634,6 +634,27 @@ public final class WindowSwitcherController {
             go(to: zone)
             return
         }
+        if entry.isFullscreen || entry.isHidden || entry.scope == nil {
+            // Évite jusqu'à 1,5 s de `Thread.sleep` (`focusOnOtherSpace`) sur `@MainActor` (Palier 3).
+            let switcher = self.switcher
+            let events = self.events
+            Task.detached(priority: .userInitiated) {
+                let result = switcher.activate(entry)
+                await MainActor.run { [weak self] in
+                    events.append(RoadieEvent(
+                        type: "switcher.activate",
+                        details: ["window": "\(entry.window.id)", "changed": "\(result.changed)", "message": result.message]
+                    ))
+                    guard let self else { return }
+                    if result.outcome == .failed {
+                        self.recoverAfterFailure(session, message: WindowSwitcherPanel.activationFailed)
+                    } else {
+                        self.close(session)
+                    }
+                }
+            }
+            return
+        }
         let result = switcher.activate(entry)
         events.append(RoadieEvent(
             type: "switcher.activate",

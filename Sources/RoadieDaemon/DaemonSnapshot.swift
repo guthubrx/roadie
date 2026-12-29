@@ -255,7 +255,7 @@ public struct SnapshotService: Sendable {
         processState.recentSnapshot(
             followFocus: followFocus,
             now: clock(),
-            stateStamp: fileModificationStamp(stageStore.fileURL.path),
+            stateStamp: StageStore.effectiveStamp(for: stageStore.fileURL),
             config: config,
             allowQuietReuse: true,
             reuseAnyRecent: true,
@@ -268,7 +268,7 @@ public struct SnapshotService: Sendable {
         if let recent = processState.recentSnapshot(
             followFocus: followFocus,
             now: clock(),
-            stateStamp: fileModificationStamp(stageStore.fileURL.path),
+            stateStamp: StageStore.effectiveStamp(for: stageStore.fileURL),
             config: config
         ) {
             return (recent, false)
@@ -283,16 +283,18 @@ public struct SnapshotService: Sendable {
     @MainActor
     func readerSnapshot(followFocus: Bool = true, producerCycle: TimeInterval? = nil,
                         reuseAnyRecent: Bool = false,
+                        allowConcurrentObservationChange: Bool = false,
+                        onRawFocusedWindowID: (@MainActor (WindowID?) -> Void)? = nil,
                         isCurrent: @MainActor () -> Bool = { true }) async -> DaemonSnapshot? {
         guard !Task.isCancelled, isCurrent() else { return nil }
         func recent() -> DaemonSnapshot? {
             processState.recentSnapshot(followFocus: followFocus, now: clock(),
-                                       stateStamp: fileModificationStamp(stageStore.fileURL.path), config: config,
+                                       stateStamp: StageStore.effectiveStamp(for: stageStore.fileURL), config: config,
                                        allowQuietReuse: true, reuseAnyRecent: reuseAnyRecent)
         }
         if producerCycle == nil, let snapshot = recent() { return snapshot }
         let expectedConfig = config
-        let stamp = fileModificationStamp(stageStore.fileURL.path)
+        let stamp = StageStore.effectiveStamp(for: stageStore.fileURL)
         let displays = provider.displays() // AppKit reste sur le fil principal.
         let permissions = provider.permissions(prompt: false)
         let acquisition: SnapshotProcessState.ReaderAcquisition
@@ -317,15 +319,23 @@ public struct SnapshotService: Sendable {
         guard !Task.isCancelled, isCurrent() else { return nil }
         // Un autre lecteur ou le producteur peut avoir publié pendant l'attente.
         if producerCycle == nil, let snapshot = recent() { return snapshot }
+        let maxObservationAge: TimeInterval = producerCycle != nil
+            ? SnapshotProcessState.producerObservationMaxAge
+            : SnapshotProcessState.sharedSnapshotMaxAge
+        // Contrat Spec 149 préservé au premier essai : un changement d'observation pendant un relevé
+        // producteur demande une passe fraîche ; en reprise (`allowConcurrentObservationChange: true`,
+        // ou sous congestion), un bruit AX passif ne jette plus le relevé déjà acquis (anti-spirale).
         guard processState.stateMutationRevision == acquisition.mutation,
-              producerCycle == nil || processState.observationGeneration == acquisition.observation,
-              acquisition.config == config, acquisition.stateStamp == fileModificationStamp(stageStore.fileURL.path),
+              (producerCycle == nil || allowConcurrentObservationChange
+               || processState.observationGeneration == acquisition.observation),
+              acquisition.config == config, acquisition.stateStamp == StageStore.effectiveStamp(for: stageStore.fileURL),
               acquisition.displays == provider.displays(),
-              clock().timeIntervalSince(observation.completedAt) < SnapshotProcessState.sharedSnapshotMaxAge
+              clock().timeIntervalSince(observation.completedAt) < maxObservationAge
         else { return nil }
         let prepared = PreparedSnapshot(permissions: permissions, displays: displays,
                                        observation: observation, mouseLocation: provider.mouseLocation(),
                                        observationGeneration: acquisition.observation)
+        onRawFocusedWindowID?(observation.focusedWindowID)
         return snapshot(promptForPermissions: false, followFocus: followFocus,
                         sharedMaxAge: producerCycle.map(SnapshotProcessState.producerMaxAge(cycle:))
                             ?? SnapshotProcessState.sharedSnapshotMaxAge,
@@ -538,7 +548,7 @@ public struct SnapshotService: Sendable {
             maxAge: sharedMaxAge,
             // Une lecture AX lente ne doit pas épuiser le cache avant sa publication.
             at: prepared?.observation.completedAt ?? clock(),
-            stateStamp: fileModificationStamp(stageStore.fileURL.path),
+            stateStamp: StageStore.effectiveStamp(for: stageStore.fileURL),
             config: config,
             observationGeneration: observationGeneration,
             marksMutation: producer
@@ -2430,7 +2440,9 @@ public extension SnapshotService {
             acceptOverBudget(command.window, requested: command.frame, generation: generation)
             return false
         }
-        let updates = commands.map { command in
+        // Palier 4 : placer les fenêtres visibles entrantes avant les masquages (`preservesSize`).
+        let orderedCommands = FrameTransitionRuntime.prioritizeIncomingBeforeHiding(commands)
+        let updates = orderedCommands.map { command in
             var update = WindowFrameUpdate(window: command.window, frame: command.frame.cgRect, preservesSize: command.preservesSize,
                               positionsBeforeResizing: command.positionsBeforeResizing || immediateWindowIDs.contains(command.window.id),
                               isIntermediateAnimationFrame: intermediate)
@@ -2440,6 +2452,9 @@ public extension SnapshotService {
         }
         let attemptStarted = Date()
         let actualFrames = updates.isEmpty ? [:] : frameWriter.setFrames(updates, generation: generation, isCurrent: isCurrent)
+        if !updates.isEmpty {
+            SystemCongestionMonitor.shared.recordAXWrite(durationMs: Date().timeIntervalSince(attemptStarted) * 1000)
+        }
 
         for command in commands {
             guard let rawActual = actualFrames[command.window.id], let actual = rawActual else {
@@ -2805,6 +2820,9 @@ private struct SnapshotWindowObservation: Sendable {
 final class SnapshotProcessState: @unchecked Sendable {
     /// Validité du snapshot partagé : couvre la bordure (120 ms) et le focus-souris (100 ms).
     static let sharedSnapshotMaxAge: TimeInterval = 0.15
+    /// Fenêtre de fraîcheur dédiée à un relevé producteur déjà terminé : évite de jeter le scan
+    /// en boucle sous charge quand `@MainActor` reprend la main après > 150 ms.
+    static let producerObservationMaxAge: TimeInterval = 2.0
     /// Marge ajoutée à l'intervalle du tiler pour qu'un tick en retard ne force pas de rescan.
     static let producerMargin: TimeInterval = 0.1
     /// Validité maximale d'un snapshot du tiler, quel que soit son intervalle.

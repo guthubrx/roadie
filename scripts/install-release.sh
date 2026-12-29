@@ -200,6 +200,10 @@ cat > "$plist_file" <<PLIST
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>Nice</key>
+  <integer>-5</integer>
   <key>StandardOutPath</key>
   <string>$log_dir/roadied.stdout.log</string>
   <key>StandardErrorPath</key>

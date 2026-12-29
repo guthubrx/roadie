@@ -176,6 +176,40 @@ public final class CommandSocketServer: @unchecked Sendable {
                 }
                 return
             }
+            if CLICommandRouter.isReadOnlyBackgroundQuery(argv),
+               let queryName = argv.dropFirst().first {
+                let bgService = self.backgroundService
+                let needsSnapshot = ["state", "windows", "displays", "desktops", "stages", "groups", "rules"].contains(queryName)
+                if !needsSnapshot || bgService.cachedGestureSnapshot() != nil {
+                    let configPath: String? = {
+                        if let idx = argv.firstIndex(of: "--config"), argv.indices.contains(idx + 1) {
+                            return argv[idx + 1]
+                        }
+                        return nil
+                    }()
+                    agentQueue.async { [weak self] in
+                        defer { close(client) }
+                        let result = AutomationQueryService(service: bgService, configPath: configPath)
+                            .query(queryName, preferCachedSnapshot: true)
+                        let encoder = JSONEncoder()
+                        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                        encoder.dateEncodingStrategy = .iso8601
+                        let exitCode: Int32
+                        if case .object(let object) = result.data, object["error"] != nil {
+                            exitCode = 64
+                        } else {
+                            exitCode = 0
+                        }
+                        if let encoded = try? encoder.encode(result),
+                           let text = String(data: encoded, encoding: .utf8) {
+                            self?.writeResponse(CommandSocketResponse(exitCode: exitCode, stdout: text + "\n"), to: client)
+                        } else {
+                            self?.writeResponse(CommandSocketResponse(exitCode: 70, stderr: "roadie: query encode failed\n"), to: client)
+                        }
+                    }
+                    return
+                }
+            }
             let router = self.router
             let queued = DispatchTime.now().uptimeNanoseconds
             let (result, start, end) = DispatchQueue.main.sync {

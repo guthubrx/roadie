@@ -427,6 +427,17 @@ public final class CLICommandRouter {
         return command == "agent"
     }
 
+    /// Commandes de lecture pure (`roadie query ...`) exécutables hors `@MainActor` sur le snapshot
+    /// déjà publié en mémoire (Palier 3, Spec 177 : 0 ms de blocage `@MainActor`).
+    nonisolated public static func isReadOnlyBackgroundQuery(_ args: [String]) -> Bool {
+        guard args.first == "query",
+              !args.contains("--help"), !args.contains("-h"),
+              let name = args.dropFirst().first, !name.hasPrefix("-")
+        else { return false }
+        return ["state", "windows", "displays", "desktops", "stages", "groups", "rules",
+                "events", "event_catalog", "performance", "restore", "components"].contains(name)
+    }
+
     private func dispatch(_ args: [String]) throws -> Int32 {
         switch args.first {
         case "onboarding":
