@@ -167,6 +167,7 @@ public final class WindowSwitcherController {
     private var hotkeys: WindowSwitcherHotkeyRegistry?
     private var settingsObserver: NSObjectProtocol?
     private var session: WindowSwitcherSession?
+    private var reusablePanel: WindowSwitcherPanel?
     private var nextSessionID = 0
 
     public convenience init(service: SnapshotService = SnapshotService()) {
@@ -196,6 +197,8 @@ public final class WindowSwitcherController {
 
     public func stop() {
         cancel()
+        reusablePanel?.orderOut(nil)
+        reusablePanel = nil
         hotkeys?.stop()
         hotkeys = nil
         if let settingsObserver { NotificationCenter.default.removeObserver(settingsObserver) }
@@ -304,7 +307,14 @@ public final class WindowSwitcherController {
         session = newSession
         hotkeys?.holdEscape(true, modifiers: required)
 
-        let panel = WindowSwitcherPanel(appearance: newSession.appearance)
+        let panel: WindowSwitcherPanel
+        if let cached = reusablePanel {
+            cached.prepareForReuse(appearance: newSession.appearance)
+            panel = cached
+        } else {
+            panel = WindowSwitcherPanel(appearance: newSession.appearance)
+            reusablePanel = panel
+        }
         panel.actionKeysEnabled = config.actionKeysEnabled
         panel.onQueryChange = { [weak self] query in self?.queryChanged(query) }
         panel.onNavigate = { [weak self] backwards in self?.advance(backwards: backwards) }
@@ -339,6 +349,29 @@ public final class WindowSwitcherController {
         newSession.timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+
+        // Spec 178 : affichage instantané à t = 0 ms depuis le relevé mémoire (0 IPC AX, 0 disque)
+        // dès l'appui sur ⌘Tab ; `loadTask` réconcilie silencieusement les fenêtres hors écran ensuite.
+        if let provisional = switcher.provisionalLoad(),
+           Self.shouldPresentImmediatelyFromCache(isRunningTests: TestEnvironment.isRunningTests, provisionalCount: provisional.entries.count) {
+            newSession.provisionalPresented = true
+            newSession.model = makeModel(entries: provisional.entries, context: provisional.context, session: newSession)
+            if newSession.state.initialBackwards { newSession.model?.selectInitialBackwards() }
+            if let ready = newSession.state.ready() {
+                switch ready {
+                case .acceptImmediately(let steps):
+                    steps.forEach { newSession.model?.next(backwards: $0) }
+                    validate(newSession)
+                case .present(let steps):
+                    steps.forEach { newSession.model?.next(backwards: $0) }
+                    presentPanel(newSession)
+                }
+            }
+        }
+    }
+
+    nonisolated static func shouldPresentImmediatelyFromCache(isRunningTests: Bool, provisionalCount: Int) -> Bool {
+        !isRunningTests && provisionalCount > 0
     }
 
     /// Clôture la phase provisoire lorsqu'une acquisition définitive aboutit ou échoue (Lot J).
@@ -649,10 +682,12 @@ public final class WindowSwitcherController {
             go(to: zone)
             return
         }
-        if entry.isFullscreen || entry.isHidden || entry.scope == nil {
-            // Évite jusqu'à 1,5 s de `Thread.sleep` (`focusOnOtherSpace`) sur `@MainActor` (Palier 3).
+        if !TestEnvironment.isRunningTests || entry.isFullscreen || entry.isHidden || entry.scope == nil {
+            // Spec 177 + 178 : ferme immédiatement la session UI (`self.session = nil`, relâche Échap)
+            // pour accepter un nouveau ⌘Tab sans attente, et déporte l'activation AX/focus hors `@MainActor`.
             let switcher = self.switcher
             let events = self.events
+            close(session)
             Task.detached(priority: .userInitiated) {
                 let result = switcher.activate(entry)
                 await MainActor.run { [weak self] in
@@ -660,12 +695,9 @@ public final class WindowSwitcherController {
                         type: "switcher.activate",
                         details: ["window": "\(entry.window.id)", "changed": "\(result.changed)", "message": result.message]
                     ))
-                    guard let self else { return }
-                    if result.outcome == .failed {
-                        self.recoverAfterFailure(session, message: WindowSwitcherPanel.activationFailed)
-                    } else {
-                        self.close(session)
-                    }
+                    guard let self, result.outcome == .failed, self.session == nil else { return }
+                    self.session = session
+                    self.recoverAfterFailure(session, message: WindowSwitcherPanel.activationFailed)
                 }
             }
             return
@@ -819,7 +851,8 @@ public final class WindowSwitcherController {
     private static func appIcons(for entries: [WindowSwitcherEntry]) -> [WindowID: NSImage] {
         var icons: [WindowID: NSImage] = [:]
         for entry in entries {
-            icons[entry.id] = NSRunningApplication(processIdentifier: entry.window.pid)?.icon
+            icons[entry.id] = SharedAppIconCache.shared.cleanedIcon(for: entry.window.bundleID)
+                ?? NSRunningApplication(processIdentifier: entry.window.pid)?.icon
         }
         return icons
     }

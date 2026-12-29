@@ -250,6 +250,13 @@ final class RailPanel: NSPanel {
         reorderPreview?.subviews.forEach { $0.needsDisplay = true }
     }
 
+    /// Met à jour immédiatement la surbrillance de la stage cliquée sans attendre le relevé suivant (Spec 178).
+    func setActiveStageOptimistic(_ stageID: StageID) {
+        for case let card as StageCardView in stack.arrangedSubviews {
+            card.setActiveOptimistic(card.stageID == stageID)
+        }
+    }
+
     private func setCollapsed(_ collapsed: Bool, animated: Bool) {
         guard autoHide else { return }
         guard isCollapsed != collapsed else { return }

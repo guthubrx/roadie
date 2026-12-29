@@ -517,6 +517,23 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         effect.addSubview(selectionLabel)
     }
 
+    /// Réinitialise l'état transitoire d'un panneau conservé en mémoire entre deux ouvertures `⌘Tab` (Spec 178).
+    func prepareForReuse(appearance: WindowSwitcherAppearance) {
+        switcherAppearance = appearance
+        activeScopeFilter = nil
+        selectedWindowID = nil
+        isSearchEditing = false
+        needsSelectionReveal = false
+        previewShown = false
+        renderedEntries = []
+        renderedImages = [:]
+        groups = WindowSwitcherGroups(entries: [])
+        field.stringValue = ""
+        selectionLabel.stringValue = ""
+        selectionLabel.textColor = .labelColor
+        setStatus("")
+    }
+
     func showLoading() {
         previewShown = false
         renderedEntries = []
@@ -545,7 +562,10 @@ final class WindowSwitcherPanel: NSPanel, NSSearchFieldDelegate {
         self.iconOnlyIDs = iconOnlyIDs
         let pids = Set(entries.map { $0.window.pid })
         appIcons = appIcons.filter { pids.contains($0.key) }
-        for pid in pids where appIcons[pid] == nil { appIcons[pid] = NSRunningApplication(processIdentifier: pid)?.icon }
+        for entry in entries where appIcons[entry.window.pid] == nil {
+            appIcons[entry.window.pid] = SharedAppIconCache.shared.cleanedIcon(for: entry.window.bundleID)
+                ?? NSRunningApplication(processIdentifier: entry.window.pid)?.icon
+        }
         groups = WindowSwitcherGroups(entries: entries)
         selectedWindowID = selectedID
         browsing.reconcile(groups: groups, selectedID: selectedID)

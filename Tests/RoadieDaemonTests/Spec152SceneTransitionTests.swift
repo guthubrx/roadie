@@ -154,7 +154,7 @@ import RoadieCore
     @Test func theRuntimePlacesOnceUnderTheScene() async throws {
         let f = try Drag143Fixture(); defer { f.clean() }; f.live.invalidate()
         let path = try #require(f.configService.state.activePath)
-        try "[fx.animations]\nenabled=true\nduration_ms=160\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try "[fx.animations]\nenabled=true\nstage_scene=true\nduration_ms=160\n".write(toFile: path, atomically: true, encoding: .utf8)
         _ = f.configService.reload(path: path)
         var captures = 0
         let image = image()
@@ -179,7 +179,7 @@ import RoadieCore
     @Test func retargetingAnAnimatedSceneNeverRestoresItsOldTarget() async throws {
         let f = try Drag143Fixture(); defer { f.clean() }; f.live.invalidate()
         let path = try #require(f.configService.state.activePath)
-        try "[fx.animations]\nenabled=true\nduration_ms=300\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try "[fx.animations]\nenabled=true\nstage_scene=true\nduration_ms=300\n".write(toFile: path, atomically: true, encoding: .utf8)
         _ = f.configService.reload(path: path)
         let image = image()
         let runtime = FrameTransitionRuntime(generations: f.generations, presentsScenes: false,

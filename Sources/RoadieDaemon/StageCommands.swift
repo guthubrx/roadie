@@ -691,7 +691,7 @@ public struct StageCommandService {
     }
 
     public func switchTo(_ rawStageID: String) -> StageCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let display = activeDisplay(in: snapshot) else {
             return StageCommandResult(message: "stage switch: no display", changed: false, outcome: .noOp)
         }
@@ -702,7 +702,7 @@ public struct StageCommandService {
     }
 
     public func switchTo(_ rawStageID: String, displayID: DisplayID) -> StageCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let display = snapshot.displays.first(where: { $0.id == displayID }) else {
             return StageCommandResult(message: "stage switch: unknown display", changed: false, outcome: .failed)
         }
@@ -721,7 +721,7 @@ public struct StageCommandService {
         bundleID: String,
         displayID: DisplayID
     ) -> StageCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let display = snapshot.displays.first(where: { $0.id == displayID }) else {
             return StageCommandResult(message: "stage switch-focus: unknown display", changed: false, outcome: .failed)
         }
@@ -738,7 +738,7 @@ public struct StageCommandService {
         guard position > 0 else {
             return StageCommandResult(message: "stage switch-position: requires a positive position", changed: false, outcome: .failed)
         }
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let display = activeDisplay(in: snapshot) else {
             return StageCommandResult(message: "stage switch-position: no display", changed: false, outcome: .noOp)
         }
@@ -1961,7 +1961,16 @@ public struct StageCommandService {
             placement.layoutScopes = fullscreenMemberID == nil ? [targetScope] : []
         }
         let layoutStartedAt = Date()
-        let (layoutPlan, layoutResult) = service.applyCommandPlacement(placement, cause: "stage.switch", generation: generation, events: events)
+        // Spec 178 : réconcilier l'état des stages en mémoire sur le relevé déjà acquis (0 IPC AX)
+        // au lieu de déclencher un second relevé Accessibilité complet dans `applyCommandPlacement`.
+        let reconciledSnapshot = service.reconciledSnapshot(reusing: snapshot, followFocus: false)
+        let (layoutPlan, layoutResult) = service.applyCommandPlacement(
+            placement,
+            snapshot: reconciledSnapshot,
+            cause: "stage.switch",
+            generation: generation,
+            events: events
+        )
         let applied = layoutResult.applied + layoutResult.clamped
         let layoutAttempted = layoutPlan.commands.count
         let layoutMs = elapsedMs(since: layoutStartedAt)
@@ -1985,8 +1994,23 @@ public struct StageCommandService {
                     }
                 }
             }
-            if !deferred, service.focus(focusedWindow) {
-                mouseFollower.follow(followedWindow)
+            if !deferred {
+                let asyncFocus = Thread.isMainThread && !TestEnvironment.isRunningTests && MainActor.assumeIsolated {
+                    FrameTransitionRuntime.shared.acceptsCommands
+                }
+                if asyncFocus {
+                    // Spec 178 : déporte le focus AX hors `@MainActor` (évite 88 à 658 ms de gel)
+                    // tout en annulant tout focus périmé si l'utilisateur enchaîne les bascules.
+                    Task.detached(priority: .userInitiated) {
+                        guard generation == PlacementGeneration.shared.current else { return }
+                        if focusService.focus(focusedWindow),
+                           generation == PlacementGeneration.shared.current {
+                            follower.follow(followedWindow)
+                        }
+                    }
+                } else if service.focus(focusedWindow) {
+                    mouseFollower.follow(followedWindow)
+                }
             }
         } else if let preferredWindowID {
             _ = focusRecall.focusOrRecallPreferred(

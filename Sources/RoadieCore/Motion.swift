@@ -103,6 +103,9 @@ public struct AnimationOverrides: Equatable, Codable, Sendable {
 public struct AnimationsConfig: Equatable, Codable, Sendable {
     public var enabled = false
     public var profile = "subtle"
+    /// Active la double capture ScreenCaptureKit + transition glissée lors d'une bascule de stage.
+    /// Désactivé par défaut (Spec 178) pour des bascules directes ultra-rapides sans latence de capture.
+    public var stageScene = false
     public var curve = "inherit"
     public var durationMS: Double?
     public var intensity: Double?
@@ -118,7 +121,7 @@ public struct AnimationsConfig: Equatable, Codable, Sendable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case enabled, profile, curve,
+        case enabled, profile, stageScene = "stage_scene", curve,
              durationMS = "duration_ms", intensity, stiffness, damping,
              move, stage, appearance, rail, launcher, switcher, overview
     }
@@ -127,7 +130,8 @@ public struct AnimationsConfig: Equatable, Codable, Sendable {
         let shared = try AnimationOverrides(from: decoder)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         profile = try c.decodeIfPresent(String.self, forKey: .profile) ?? "subtle"
-        guard ["none", "subtle", "smooth", "expressive"].contains(profile) else {
+        stageScene = try c.decodeIfPresent(Bool.self, forKey: .stageScene) ?? false
+        guard ["none", "snappy", "subtle", "smooth", "expressive"].contains(profile) else {
             throw DecodingError.dataCorruptedError(forKey: .profile, in: c, debugDescription: "unknown animation profile")
         }
         curve = shared.curve; durationMS = shared.durationMS; intensity = shared.intensity
@@ -166,6 +170,7 @@ public struct AnimationsConfig: Equatable, Codable, Sendable {
         }
         var base: MotionPolicy
         switch profile {
+        case "snappy": base = MotionPolicy(curve: .easeOut, duration: 0.08, intensity: 0.30)
         case "smooth": base = MotionPolicy(curve: .easeInOut, duration: 0.25, intensity: 0.65)
         case "expressive": base = MotionPolicy(curve: .spring, duration: 0.38, intensity: 1, stiffness: 650, damping: 0.75)
         default: base = MotionPolicy(curve: .easeOut, duration: 0.16, intensity: 0.35)

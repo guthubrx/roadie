@@ -1177,7 +1177,7 @@ Values: an empty string, `control`, `option`, `command`, `shift`, or a combinati
 
 ### Stage transition direction
 
-When moving up to a previous stage, its windows enter from below and move upward into place. When moving down, they enter from above and move downward. Direct jumps follow the rail order; Next and Previous retain their direction when wrapping. Offscreen storage does not determine the visible path. Temporary screenshots show the short transition while the real windows are placed underneath. Existing animation settings still apply. When capture is late or unavailable, the stage switches directly.
+When moving up to a previous stage, its windows enter from below and move upward into place. When moving down, they enter from above and move downward. Direct jumps follow the rail order; Next and Previous retain their direction when wrapping. Offscreen storage does not determine the visible path. By default (`[fx.animations].stage_scene = false`), stage switches run directly and asynchronously for minimal latency; enabling `stage_scene = true` (in Settings > Effects) restores the sliding two-screenshot scene transition. The `[fx.animations].profile = "snappy"` (`80 ms`) profile provides short animations alongside `none`, `subtle`, `smooth`, and `expressive`.
 
 ### Switcher & Launcher Quick Wins (Spec 161)
 

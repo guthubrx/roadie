@@ -136,7 +136,9 @@ public final class FrameTransitionRuntime {
                 return "\(command.window.id.rawValue):\(from.x),\(from.y),\(from.width),\(from.height)->\(to.x),\(to.y),\(to.width),\(to.height);preservesSize=\(command.preservesSize)"
             }.joined(separator: "|")
         ]))
-        let isScene = !congested && stageScene != nil && transitionDirection != nil && action == .stage
+        let isScene = !congested && service.effectiveConfig.fx.animations.stageScene
+            && stageScene != nil && transitionDirection != nil && action == .stage
+        let directAsync = congested || (action == .stage && stageScene != nil && !isScene)
         if session?.generation != generation || session?.finalSubmitted == true || session?.scene != nil || isScene {
             let retained = Set(plan.commands.map { "ax-\(ObjectIdentifier(self))-\($0.window.pid)-\($0.window.id.rawValue)" })
             // Révoquer les anciens lots sans perdre la vitesse des fenêtres reprises.
@@ -191,10 +193,11 @@ public final class FrameTransitionRuntime {
             }
             self.timer = timer; RunLoop.main.add(timer, forMode: .common)
         }
-        if congested {
-            // Mode dégradé doux sous charge (Palier 1 + Palier 3 + Palier 4) : zéro trame 120 Hz,
-            // zéro capture ScreenCaptureKit, zéro blocage `@MainActor` ; envoie directement le lot
-            // final asynchrone sur les files par PID (annulable par génération), fenêtres entrantes d'abord.
+        if directAsync {
+            // Mode direct ultra-rapide (Spec 178) ou dégradé doux sous congestion (Spec 177) :
+            // zéro trame 120 Hz, zéro capture ScreenCaptureKit, zéro blocage `@MainActor` ;
+            // envoie directement le lot final asynchrone sur les files par PID (annulable par génération),
+            // fenêtres entrantes d'abord.
             let prioritized = Self.prioritizeIncomingBeforeHiding(plan.commands).map { original -> ApplyCommand in
                 var command = original
                 if immediateWindowIDs.contains(command.window.id) { command.positionsBeforeResizing = true }
@@ -301,6 +304,74 @@ public final class FrameTransitionRuntime {
         if !immediateWindowIDs.isEmpty || current.finished.count == current.commands.count { pulse() }
         return ApplyResult(attempted: 0, applied: 0, clamped: 0, failed: 0,
             items: plan.commands.map { ApplyResultItem(windowID: $0.window.id, status: .deferred, requested: $0.frame, actual: nil) })
+    }
+
+    /// Placement asynchrone immédiat hors animation (Spec 178) : envoie directement le lot final
+    /// priorisé (entrantes avant masquages) sur `InteractiveFrameDispatcher` par PID, annulable
+    /// par génération et sans bloquer `@MainActor`.
+    func scheduleImmediateAsync(
+        _ plan: ApplyPlan,
+        service: SnapshotService,
+        generation: UInt64,
+        immediateWindowIDs: Set<WindowID> = []
+    ) -> ApplyResult? {
+        guard !plan.commands.isEmpty,
+              generation == generations.current,
+              generation != PlacementGeneration.outsideBudget,
+              !isMouseDown() else { return nil }
+        if session?.generation != generation || session?.finalSubmitted == true || session?.scene != nil {
+            cancel(notifyEnded: false)
+        }
+        let current: Session
+        if let existing = session { current = existing }
+        else {
+            current = Session(service: service, generation: generation, generations: generations)
+            session = current
+            current.dispatcher = InteractiveFrameDispatcher(
+                service: service,
+                permit: current.permit,
+                allowIntermediateStart: { _, _ in false }
+            ) { [weak self, weak current] result, generation in
+                guard let current else { return }
+                var final: [ApplyResultItem] = []
+                for item in result.items {
+                    if let frame = item.actual { current.windows[item.windowID]?.frame = frame }
+                    if current.finalSubmitted, generation == current.generation, item.requested == current.commands[item.windowID]?.frame {
+                        current.finalResults[item.windowID] = item
+                        final.append(item)
+                    }
+                }
+                if !final.isEmpty {
+                    let appliedResult = ApplyResult(
+                        attempted: final.count,
+                        applied: final.filter { $0.status == .applied }.count,
+                        clamped: final.filter { $0.status == .clamped }.count,
+                        failed: final.filter { $0.status == .failed }.count,
+                        items: final
+                    )
+                    self?.onFinalResult?(appliedResult, ApplyPlan(commands: Array(current.commands.values)), current.generation)
+                }
+                if let self, self.session === current, current.finalSubmitted, current.dispatcher.isIdle, current.scene == nil {
+                    self.cancel(completed: true)
+                }
+            }
+        }
+        let prioritized = Self.prioritizeIncomingBeforeHiding(plan.commands).map { original -> ApplyCommand in
+            var command = original
+            if immediateWindowIDs.contains(command.window.id) { command.positionsBeforeResizing = true }
+            return command
+        }
+        current.commands = Dictionary(prioritized.map { ($0.window.id, $0) }, uniquingKeysWith: { _, last in last })
+        current.windows = Dictionary(prioritized.map { ($0.window.id, $0.window) }, uniquingKeysWith: { _, last in last })
+        current.finalSubmitted = true
+        current.dispatcher.submit(prioritized, generation: current.generation)
+        return ApplyResult(
+            attempted: 0,
+            applied: 0,
+            clamped: 0,
+            failed: 0,
+            items: prioritized.map { ApplyResultItem(windowID: $0.window.id, status: .deferred, requested: $0.frame, actual: nil) }
+        )
     }
 
     /// Ne pas activer une fenêtre encore au parking pendant la capture source.

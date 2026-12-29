@@ -158,7 +158,7 @@ struct WindowSwitcherService {
 
     func activate(_ entry: WindowSwitcherEntry) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot(followFocus: false)
+        let snapshot = service.fastCommandSnapshot(followFocus: false)
         guard ProcessLiveness.isAlive(entry.window.pid) else {
             return .failure("switcher activate: application not running")
         }

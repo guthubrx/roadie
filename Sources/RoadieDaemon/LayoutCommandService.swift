@@ -33,7 +33,7 @@ public struct LayoutCommandService {
     // O(w log w) - w = fenêtres du snapshot.
     public func balance() -> LayoutCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let treeScopes = snapshot.displays.compactMap { display -> StageScope? in
             guard let scope = snapshot.state.activeScope(on: display.id),
                   snapshot.state.stage(scope: scope)?.mode.usesTreeEngine == true
@@ -79,7 +79,7 @@ public struct LayoutCommandService {
             snapshot.windows.compactMap { entry in entry.scope.map { (entry.window.id, $0) } },
             uniquingKeysWith: { first, _ in first }
         )
-        let plan = ApplyPlan(commands: service.applyPlan(from: service.snapshot(), generation: generation).commands.filter { command in
+        let plan = ApplyPlan(commands: service.applyPlan(from: service.reconciledSnapshot(reusing: snapshot, followFocus: false), generation: generation).commands.filter { command in
             scopesByWindowID[command.window.id].map { !treeScopes.contains($0) } ?? true
         })
         let result = service.apply(plan, generation: generation)
@@ -315,7 +315,7 @@ public struct LayoutCommandService {
 
     private func resolvedContext(for explicitScope: StageScope?) -> (snapshot: DaemonSnapshot, scope: StageScope, stage: RoadieStages.StageState)? {
         guard let explicitScope else { return activeContext() }
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let stage = snapshot.state.stage(scope: explicitScope) else { return nil }
         return (snapshot, explicitScope, stage)
     }
@@ -369,7 +369,7 @@ public struct LayoutCommandService {
     }
 
     private func activeContext() -> (snapshot: DaemonSnapshot, scope: StageScope, stage: RoadieStages.StageState)? {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         if let focusedID = snapshot.focusedWindowID,
            let focused = snapshot.windows.first(where: { entry in
                guard let scope = entry.scope else { return false }

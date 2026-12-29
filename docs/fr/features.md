@@ -1219,7 +1219,7 @@ Valeurs : chaîne vide, `control`, `option`, `command`, `shift` ou une combinais
 
 ### Sens des animations entre stages
 
-En remontant vers une stage précédente, ses fenêtres arrivent du bas et montent vers leur place. En descendant, elles arrivent du haut et descendent. L'ordre du rail décide du sens lors d'un saut direct ; Suivante et Précédente conservent leur sens au bouclage. La position de rangement hors écran ne détermine pas le trajet visible. Une capture temporaire montre le mouvement pendant la courte transition, puis laisse place aux vraies fenêtres déjà positionnées. Les réglages d'animation existants restent applicables. Si la capture tarde ou n'est pas disponible, la bascule reste directe.
+En remontant vers une stage précédente, ses fenêtres arrivent du bas et montent vers leur place. En descendant, elles arrivent du haut et descendent. L'ordre du rail décide du sens lors d'un saut direct ; Suivante et Précédente conservent leur sens au bouclage. La position de rangement hors écran ne détermine pas le trajet visible. Par défaut (`[fx.animations].stage_scene = false`), la bascule est directe et asynchrone pour un délai minimal ; activer `stage_scene = true` (dans Paramètres > Effets) réactive la transition glissée par double capture temporaire. Le profil `[fx.animations].profile = "snappy"` (`80 ms`) offre des animations courtes à côté de `none`, `subtle`, `smooth` et `expressive`.
 
 ### Quick Wins Switcher & Lanceur (Spec 161)
 

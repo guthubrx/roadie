@@ -149,6 +149,12 @@ final class StageCardView: NSControl {
     }
 
     /// Met à jour la carte en place sans recréer la vue ni ses contraintes (Spec 158).
+    func setActiveOptimistic(_ active: Bool) {
+        guard isActive != active else { return }
+        isActive = active
+        needsDisplay = true
+    }
+
     func update(
         stage: PersistentStage,
         displayLabel: String,

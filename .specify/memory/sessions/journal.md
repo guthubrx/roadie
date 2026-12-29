@@ -730,3 +730,12 @@ Pour maintenir la réactivité de Roadie quand le Mac est saturé en CPU, quatre
 4. **Observation dirty-PID et priorité aux fenêtres entrantes (Palier 4)** : réutilisation de `AXAttributeCache` (`volatileTTL = 60 s`) avant `AXApplicationWindows(pid:)` pour éviter les IPC AX sur les processus d'arrière-plan inchangés, et exécution des fenêtres visibles entrantes avant les masquages dans `FrameTransitionRuntime` et `SnapshotService.apply`.
 
 Validation : 6 tests dédiés dans `Spec177HighLoadArchitectureTests`, suite complète Swift (`2 810` tests dans `410` suites + `9` XCTest) et `34` tests Python (`scripts/tests`) verts, build Release signé `roadied-cert` installé, redémarré et vérifié en live.
+
+## Session 178 du 29 décembre 2026 - Ultra-réactivité (stages, fenêtres, NavRail et sélecteur) et annulation ⌘Échap
+
+Après l'ajout de l'annulation du sélecteur par `⌘Échap` (fil dédié `CGEventTap` + variantes Carbon + `WindowSwitcherController.handleEscape()`), quatre axes d'accélération directe ont été intégrés :
+
+1. **Bascules de stages (Axe A)** : ajout du profil `snappy` (`80 ms`) et de `[fx.animations].stage_scene = false` par défaut (bascule directe asynchrone sans double capture ScreenCaptureKit de `90 à 220 ms`, réactivable dans Paramètres > Effets), suppression du second relevé AX redondant dans `StageCommands.switchDisplay` (`SnapshotService.reconciledSnapshot(reusing:)`), et focus AX asynchrone annulable par génération.
+2. **Commandes fenêtres et placements hors animation (Axe B)** : `SnapshotService.fastCommandSnapshot()` sur les commandes chaudes (`StageCommands`, `WindowCommands`, `LayoutCommandService`) et `FrameTransitionRuntime.scheduleImmediateAsync` pour déporter même les placements sans animation sur `InteractiveFrameDispatcher` par PID.
+3. **NavRail (Axe C)** : cache mémoire `(chemin, mtime)` de `RailVisualConfig`, surbrillance optimiste immédiate au clic (`RailPanel.setActiveStageOptimistic`), et cadence du timer actif de survol/auto-hide ramenée de `80 ms` à `16 ms` (zéro timer au repos).
+4. **Sélecteur `⌘Tab` (Axe D)** : présentation immédiate à `t = 0 ms` depuis `provisionalLoad()`, réutilisation du `WindowSwitcherPanel` et de `SharedAppIconCache`, et libération immédiate de la session UI avec activation AX asynchrone pour toutes les fenêtres.

@@ -75,6 +75,7 @@ public final class RailController {
     }()
     private var focusedWindowID: WindowID?
     private var protectedBlurredWindows: [WindowID: Date] = [:]
+    private var cachedVisualConfig: (path: String, stamp: [Int64], settings: RailSettings, config: RailVisualConfig)?
 
     public init(
         store: StageStore = StageStore(),
@@ -426,10 +427,10 @@ public final class RailController {
             || panels.values.contains(where: { $0.isVisible && $0.hasPendingAutoHide })
         if needsTimer {
             guard hoverTimer == nil else { return }
-            let newHoverTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            let newHoverTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateRailHover() }
             }
-            newHoverTimer.tolerance = 0.02
+            newHoverTimer.tolerance = 0.004
             hoverTimer = newHoverTimer
             RunLoop.main.add(newHoverTimer, forMode: .common)
         } else {
@@ -1052,11 +1053,13 @@ public final class RailController {
     private func perform(_ action: RailAction, displayID: DisplayID) {
         switch action {
         case .switchStage(let stageID):
+            panels[displayID]?.setActiveStageOptimistic(stageID)
             print("rail switch stage \(stageID.rawValue)")
             fflush(stdout)
             events.append(RoadieEvent(type: "rail_stage_switch", details: ["displayID": displayID.rawValue, "stageID": stageID.rawValue]))
             _ = commandService.switchTo(stageID.rawValue, displayID: displayID)
         case .focusStageWindow(let stageID, let windowID, let bundleID):
+            panels[displayID]?.setActiveStageOptimistic(stageID)
             print("rail focus stage \(stageID.rawValue) window \(windowID.rawValue)")
             fflush(stdout)
             events.append(RoadieEvent(type: "rail_stage_app_focus", details: [
@@ -1456,14 +1459,25 @@ public final class RailController {
         let startedAt = Date()
         let latencyMs = requestedAt.map { startedAt.timeIntervalSince($0) * 1000 }
         let configPath = ConfigReloadService.shared.state.activePath ?? RoadieConfigLoader.defaultConfigPath()
+        let configStamp = fileModificationStamp(configPath)
         lastConfigRefreshPath = configPath
-        lastConfigRefreshStamp = fileModificationStamp(configPath)
+        lastConfigRefreshStamp = configStamp
         let snapshotMs = Date().timeIntervalSince(startedAt) * 1000
         updateFocusSensitiveCaptureProtection(from: snapshot)
         let state = store.state()
         lastStageStoreRailSignature = Self.railSignature(for: state)
-        let settings = RailSettings.load(path: configPath)
-        var config = RailVisualConfig.load(settings: settings)
+        let settings: RailSettings
+        var config: RailVisualConfig
+        if let cached = cachedVisualConfig, cached.path == configPath, cached.stamp == configStamp {
+            settings = cached.settings
+            config = cached.config
+        } else {
+            let loadedSettings = RailSettings.load(path: configPath)
+            let loadedConfig = RailVisualConfig.load(settings: loadedSettings)
+            cachedVisualConfig = (configPath, configStamp, loadedSettings, loadedConfig)
+            settings = loadedSettings
+            config = loadedConfig
+        }
         let runtimeState = railRuntimeStateStore.load()
         config.stageLabel.visibleUntil = runtimeState.stageLabelsVisibleUntil
         let recordConfig = snapshotService.effectiveConfig.experimental.targetRecord

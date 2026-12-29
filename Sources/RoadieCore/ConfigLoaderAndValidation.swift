@@ -239,7 +239,7 @@ private enum ConfigValidationRules {
         var keys: [String: Set<String>] = [
             "": [],
             "fx": ["drop_preview", "drag_preview", "drag_preview_opacity_percent", "drag_preview_scale_percent"],
-            "fx.animations": ["enabled", "profile", "curve", "duration_ms", "intensity", "stiffness", "damping", "move", "stage", "appearance", "rail", "launcher", "switcher", "overview"],
+            "fx.animations": ["enabled", "profile", "stage_scene", "curve", "duration_ms", "intensity", "stiffness", "damping", "move", "stage", "appearance", "rail", "launcher", "switcher", "overview"],
             "fx.animations.move": ["enabled", "curve", "duration_ms", "intensity", "stiffness", "damping"],
             "fx.animations.stage": ["enabled", "curve", "duration_ms", "intensity", "stiffness", "damping"],
             "fx.animations.appearance": ["enabled", "curve", "duration_ms", "intensity", "stiffness", "damping"],

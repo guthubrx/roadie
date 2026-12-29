@@ -379,6 +379,40 @@ public struct SnapshotService: Sendable {
         processState.invalidatePublished()
     }
 
+    /// Reconstruit la vue logique (`scopes`, `activeStageID`) à partir d'un relevé déjà acquis,
+    /// sans aucun nouvel appel Accessibilité ni CoreGraphics (0 IPC, Spec 178).
+    public func reconciledSnapshot(reusing observed: DaemonSnapshot, followFocus: Bool = false) -> DaemonSnapshot {
+        let prepared = PreparedSnapshot(
+            permissions: observed.permissions,
+            displays: observed.displays,
+            observation: SnapshotWindowObservation(
+                windows: observed.windows.map(\.window),
+                inventory: observed.existingWindowPIDs,
+                focusedWindowID: followFocus ? observed.focusedWindowID : nil,
+                completedAt: clock()
+            ),
+            mouseLocation: nil,
+            observationGeneration: processState.observationGeneration
+        )
+        return snapshot(
+            promptForPermissions: false,
+            followFocus: followFocus,
+            sharedMaxAge: SnapshotProcessState.sharedSnapshotMaxAge,
+            producer: false,
+            prepared: prepared
+        )
+    }
+
+    /// Retourne le relevé déjà publié en mémoire s'il est encore frais et sans événement AX
+    /// intermédiaire (0 IPC AX) ; sinon réalise un relevé complet (Spec 178).
+    public func fastCommandSnapshot(followFocus: Bool = true) -> DaemonSnapshot {
+        if !TestEnvironment.isRunningTests,
+           let cached = validCachedSnapshot(followFocus: followFocus) {
+            return cached
+        }
+        return snapshot(followFocus: followFocus)
+    }
+
     public func snapshot(promptForPermissions: Bool = false, followFocus: Bool = true) -> DaemonSnapshot {
         snapshot(promptForPermissions: promptForPermissions, followFocus: followFocus, sharedMaxAge: SnapshotProcessState.sharedSnapshotMaxAge, producer: false)
     }
@@ -2421,14 +2455,23 @@ public extension SnapshotService {
                policyOverride: MotionPolicy? = nil) -> ApplyResult {
         // Les appels interactifs publish=false gardent leur contrat immédiat. Les commandes
         // hors MainActor restent immédiates ; aucun transfert synchrone vers le fil principal.
-        if publish, Thread.isMainThread, (policyOverride?.enabled == true || effectiveConfig.fx.animations.enabled) {
+        if publish, Thread.isMainThread {
+            let animationsEnabled = policyOverride?.enabled == true || effectiveConfig.fx.animations.enabled
             let deferred = MainActor.assumeIsolated {
                 let runtime = FrameTransitionRuntime.shared
                 guard runtime.acceptsCommands else { return nil as ApplyResult? }
-                let displays = animationDisplays ?? cachedGestureSnapshot()?.displays ?? provider.displays()
-                return runtime.schedule(plan, service: self, generation: generation, action: animation,
-                    immediateWindowIDs: immediateWindowIDs, transitionDirection: transitionDirection, displays: displays,
-                    stageScene: stageScene, policyOverride: policyOverride)
+                if animationsEnabled {
+                    let displays = animationDisplays ?? cachedGestureSnapshot()?.displays ?? provider.displays()
+                    return runtime.schedule(plan, service: self, generation: generation, action: animation,
+                        immediateWindowIDs: immediateWindowIDs, transitionDirection: transitionDirection, displays: displays,
+                        stageScene: stageScene, policyOverride: policyOverride)
+                }
+                // Spec 178 : même sans animation (profil `none` ou `enabled = false`), envoyer
+                // les placements de manière asynchrone par PID (annulable par génération) pour ne
+                // jamais bloquer `@MainActor` sur `AXWindowFrameWriter.setFrames`.
+                guard !TestEnvironment.isRunningTests else { return nil as ApplyResult? }
+                return runtime.scheduleImmediateAsync(plan, service: self, generation: generation,
+                    immediateWindowIDs: immediateWindowIDs)
             }
             if let deferred { return deferred }
         }

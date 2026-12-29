@@ -51,7 +51,7 @@ public struct WindowCommandService {
     }
 
     public func focus(_ direction: Direction, allowCrossDisplay: Bool = true) -> WindowCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let pair = activeAndNeighbor(in: snapshot, direction: direction) else {
             guard allowCrossDisplay else {
                 let result = WindowCommandResult(
@@ -97,7 +97,7 @@ public struct WindowCommandService {
     private func recenterScrollingRibbonIfNeeded(scope: StageScope, snapshot: DaemonSnapshot, direction: Direction? = nil) {
         guard snapshot.state.stage(scope: scope)?.mode == .scrolling else { return }
         let gen = PlacementGeneration.shared.next()
-        let refreshed = service.snapshot(followFocus: false)
+        let refreshed = service.reconciledSnapshot(reusing: snapshot, followFocus: false)
         let ordered = refreshed.state.stage(scope: scope)?.windowIDs ?? []
         guard !ordered.isEmpty else { return }
         let smoothPolicy: MotionPolicy? = service.effectiveConfig.tiling.scrollingSmoothScroll
@@ -113,7 +113,7 @@ public struct WindowCommandService {
     }
 
     public func focusBackAndForth() -> WindowCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let active = activeWindow(in: snapshot), let scope = active.scope else {
             return WindowCommandResult(message: "focus back-and-forth: no active window", changed: false, outcome: .noOp)
         }
@@ -138,7 +138,7 @@ public struct WindowCommandService {
     }
 
     public func focus(windowID: WindowID) -> WindowCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let entry = snapshot.windows.first(where: { $0.window.id == windowID }) else {
             return WindowCommandResult(message: "focus: unknown window \(windowID.rawValue)", changed: false, outcome: .failed)
         }
@@ -157,7 +157,7 @@ public struct WindowCommandService {
                         state.update(persistent)
                     }
                 }
-                _ = service.snapshot(followFocus: false)
+                _ = service.reconciledSnapshot(reusing: snapshot, followFocus: false)
             } else if mode?.supportsSlotTabGroups == true {
                 _ = try? stageStore.mutateChecked { state in
                     if state.tabbedGroup(containing: windowID, in: scope) != nil {
@@ -167,7 +167,7 @@ public struct WindowCommandService {
                         state.update(persistent)
                     }
                 }
-                _ = service.snapshot(followFocus: false)
+                _ = service.reconciledSnapshot(reusing: snapshot, followFocus: false)
             }
             recenterScrollingRibbonIfNeeded(scope: scope, snapshot: snapshot)
         }
@@ -322,7 +322,7 @@ public struct WindowCommandService {
 
     public func move(_ direction: Direction) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         if let context = activeTree(in: snapshot) {
             return treeCommand(.move, direction, snapshot: snapshot, context: context, generation: generation)
         }
@@ -431,7 +431,7 @@ public struct WindowCommandService {
 
     public func warp(_ direction: Direction) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         if let context = activeTree(in: snapshot) {
             return treeCommand(.warp, direction, snapshot: snapshot, context: context, generation: generation)
         }
@@ -509,7 +509,7 @@ public struct WindowCommandService {
 
     public func resize(_ direction: Direction) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         if let context = activeTree(in: snapshot) {
             return treeCommand(.resize, direction, snapshot: snapshot, context: context, generation: generation)
         }
@@ -687,7 +687,7 @@ public struct WindowCommandService {
 
     /// Ferme gracieusement la fenêtre ciblée (ou focalisée) via son bouton AX de fermeture (Spec 160).
     public func close(windowID: WindowID? = nil) -> WindowCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let entry: ScopedWindowSnapshot?
         if let windowID {
             entry = snapshot.windows.first { $0.window.id == windowID }
@@ -726,7 +726,7 @@ public struct WindowCommandService {
     /// de la même application (`bundleID`) que la fenêtre ciblée ou active (Spec 160).
     public func gatherApp(windowID: WindowID? = nil) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let anchor: ScopedWindowSnapshot?
         if let windowID {
             anchor = snapshot.windows.first { $0.window.id == windowID }
@@ -857,7 +857,7 @@ public struct WindowCommandService {
 
     public func reset() -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let active = activeWindow(in: snapshot),
               let scope = active.scope,
               let display = snapshot.displays.first(where: { $0.id == scope.displayID })
@@ -910,7 +910,7 @@ public struct WindowCommandService {
     /// O(w) à l'entrée ; la sortie réutilise le coût du plan du scope (O(w log w), validation O(w²)).
     private func toggleZoom(reservingRail: Bool, windowID: WindowID? = nil) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let name = reservingRail ? "maximize" : "fullscreen"
         // La maximisation vise le focus réel, même si le plein écran natif le rend non tilable.
         // Le repli de sélection du plein écran historique reste inchangé.
@@ -1841,7 +1841,7 @@ public struct WindowCommandService {
         guard delta != 0 else {
             return .noChange("tab cycle: zero delta")
         }
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let active = activeWindow(in: snapshot),
               let scope = active.scope,
               let stage = snapshot.state.stage(scope: scope)
@@ -1981,7 +1981,7 @@ public struct WindowCommandService {
     /// Empile la fenêtre active (ou `windowID`) en onglet dans la tuile / colonne voisine dans `direction`.
     public func tabStack(_ direction: Direction, windowID: WindowID? = nil) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let targetEntry: ScopedWindowSnapshot?
         if let windowID {
             targetEntry = snapshot.windows.first(where: { $0.window.id == windowID })
@@ -2096,7 +2096,7 @@ public struct WindowCommandService {
     /// Détache la fenêtre active (ou `windowID`) de son groupe d'onglets dans sa propre tuile / colonne.
     public func tabUnstack(_ direction: Direction? = nil, windowID: WindowID? = nil) -> WindowCommandResult {
         let generation = PlacementGeneration.shared.next()
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         let targetEntry: ScopedWindowSnapshot?
         if let windowID {
             targetEntry = snapshot.windows.first(where: { $0.window.id == windowID })
@@ -2216,7 +2216,7 @@ public struct WindowCommandService {
     /// Déplace l'onglet actif d'un cran à gauche (`-1`) ou à droite (`+1`) dans sa barre d'onglets.
     public func tabMove(delta: Int) -> WindowCommandResult {
         guard delta != 0 else { return .noChange("tab move: zero delta") }
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let active = activeWindow(in: snapshot),
               let scope = active.scope,
               let stage = snapshot.state.stage(scope: scope)
@@ -2269,7 +2269,7 @@ public struct WindowCommandService {
 
     /// Place l'onglet `windowID` à l'index `toIndex` (réordonnancement par glisser horizontal dans la barre).
     public func tabReorder(windowID: WindowID, toIndex: Int) -> WindowCommandResult {
-        let snapshot = service.snapshot()
+        let snapshot = service.fastCommandSnapshot()
         guard let entry = snapshot.windows.first(where: { $0.window.id == windowID }),
               let scope = entry.scope,
               let stage = snapshot.state.stage(scope: scope)
